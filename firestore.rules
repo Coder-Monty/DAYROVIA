@@ -1,0 +1,121 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function registered() {
+      return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+    function acceptedFriend(a, b) {
+      return (
+        existsAfter(/databases/$(database)/documents/dayroviaFriendRequests/$(a + '_' + b)) &&
+        getAfter(/databases/$(database)/documents/dayroviaFriendRequests/$(a + '_' + b)).data.status == 'accepted'
+      ) || (
+        existsAfter(/databases/$(database)/documents/dayroviaFriendRequests/$(b + '_' + a)) &&
+        getAfter(/databases/$(database)/documents/dayroviaFriendRequests/$(b + '_' + a)).data.status == 'accepted'
+      ) || (
+        exists(/databases/$(database)/documents/dayroviaFriendRequests/$(a + '_' + b)) &&
+        get(/databases/$(database)/documents/dayroviaFriendRequests/$(a + '_' + b)).data.status == 'accepted'
+      ) || (
+        exists(/databases/$(database)/documents/dayroviaFriendRequests/$(b + '_' + a)) &&
+        get(/databases/$(database)/documents/dayroviaFriendRequests/$(b + '_' + a)).data.status == 'accepted'
+      );
+    }
+
+    // Standalone DAYROVIA rules for a fresh, dedicated Firebase project.
+    match /dayroviaUsers/{uid} {
+      allow read, write: if owns(uid);
+      match /state/{documentId} {
+        allow read, write: if owns(uid);
+      }
+      match /groups/{groupId} {
+        allow read, write: if owns(uid);
+      }
+      match /friends/{friendUid} {
+        allow read: if owns(uid) || (owns(friendUid) && acceptedFriend(uid, friendUid));
+        allow create, update: if registered() && (owns(uid) || owns(friendUid)) && acceptedFriend(uid, friendUid);
+        allow delete: if registered() && (owns(uid) || owns(friendUid));
+      }
+    }
+
+    match /dayroviaPublicStats/{uid} {
+      allow get, list: if registered() && (
+        owns(uid) || exists(/databases/$(database)/documents/dayroviaUsers/$(uid)/friends/$(request.auth.uid))
+      );
+      allow create, update: if registered() && owns(uid);
+      allow delete: if owns(uid);
+    }
+
+    match /dayroviaProfiles/{uid} {
+      allow get, list: if registered();
+      allow create, update: if registered() && owns(uid);
+      allow delete: if registered() && owns(uid);
+    }
+
+    match /dayroviaGroups/{groupId} {
+      allow create: if registered()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.memberUids is list
+        && request.resource.data.memberUids.size() == 1
+        && request.resource.data.memberUids[0] == request.auth.uid;
+      // Anonymous guests may discover public groups, but cannot join or create them.
+      allow get, list: if signedIn() && (
+        resource.data.visibility == 'public' || request.auth.uid in resource.data.memberUids
+      );
+      allow update: if registered() && (
+        resource.data.ownerId == request.auth.uid ||
+        // A member may remove only their own UID when leaving/deleting an account.
+        (
+          request.auth.uid in resource.data.memberUids
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids'])
+          && request.resource.data.memberUids is list
+          && request.resource.data.memberUids.size() == resource.data.memberUids.size() - 1
+          && resource.data.memberUids.hasAll(request.resource.data.memberUids)
+          && !(request.auth.uid in request.resource.data.memberUids)
+        ) ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'lastUsedInviteCode'])
+          && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+          && request.resource.data.memberUids.hasAny([request.auth.uid])
+          && request.resource.data.lastUsedInviteCode == resource.data.inviteCode
+          && get(/databases/$(database)/documents/dayroviaInvites/$(resource.data.inviteCode)).data.groupId == groupId
+        )
+      );
+      allow delete: if registered() && resource.data.ownerId == request.auth.uid;
+      match /stats/{uid} {
+        allow read: if registered() && request.auth.uid in get(/databases/$(database)/documents/dayroviaGroups/$(groupId)).data.memberUids;
+        allow create, update: if registered() && owns(uid) && request.auth.uid in get(/databases/$(database)/documents/dayroviaGroups/$(groupId)).data.memberUids;
+        allow delete: if registered() && owns(uid);
+      }
+    }
+
+    match /dayroviaInvites/{code} {
+      allow get: if registered();
+      // A signed-in creator may list only their own invitations for cleanup.
+      allow list: if registered() && resource.data.createdBy == request.auth.uid;
+      allow create: if registered() && request.resource.data.createdBy == request.auth.uid;
+      allow update, delete: if registered() && resource.data.createdBy == request.auth.uid;
+    }
+
+    match /dayroviaFriendRequests/{requestId} {
+      allow create: if registered()
+        && request.resource.data.fromUid == request.auth.uid
+        && request.resource.data.toUid is string
+        && request.resource.data.toUid != request.auth.uid
+        && request.resource.data.status == 'pending';
+      allow get, list: if registered() && (
+        resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid
+      );
+      allow update: if registered()
+        && resource.data.toUid == request.auth.uid
+        && request.resource.data.fromUid == resource.data.fromUid
+        && request.resource.data.toUid == resource.data.toUid
+        && request.resource.data.status == 'accepted'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'acceptedAt']);
+      allow delete: if registered() && (
+        resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid
+      );
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "projects": {
+    "dayrovia-prod": "dayrovia-2026"
+  },
+  "targets": {
+    "dayrovia-2026": {
+      "hosting": {
+        "dayrovia": [
+          "dayrovia-2026"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}

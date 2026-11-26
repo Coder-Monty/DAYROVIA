@@ -1,0 +1,20 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "dayroviaPresence": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('dayroviaPresenceAccess').child($uid).child(auth.uid).val() === true)",
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    },
+    "dayroviaPresenceAccess": {
+      "$ownerUid": {
+        ".read": "auth != null && auth.uid === $ownerUid",
+        "$friendUid": {
+          ".write": "auth != null && ((auth.uid === $ownerUid && (newData.val() === true || !newData.exists())) || (auth.uid === $friendUid && !newData.exists()))"
+        }
+      }
+    }
+  }
+}
