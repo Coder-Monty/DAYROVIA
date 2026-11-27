@@ -21,7 +21,7 @@ A unified study and productivity platform with personal planning, stopwatch/Pomo
 - 25, 50, 90-minute presets and custom focus duration
 - Pause, resume and finish controls
 - Configurable focus/break lengths and optional auto-start break
-- Recent completed focus-session history and guarded manual correction
+- Recent completed focus-session history (read-only; session duration cannot be edited from history)
 - Timestamp-based elapsed-time calculation and recovery after backgrounding
 
 ### Productivity
@@ -31,15 +31,19 @@ A unified study and productivity platform with personal planning, stopwatch/Pomo
 - Future dates are disabled
 - Removing a task stops it appearing from the current day forward while preserving past checkpoints
 - Daily study goal, target milestone and countdown
+- Monthly calendar with completed/total checkpoint counts; past days are read-only and future dates are disabled
 - Current and best task-completion streaks
 
 ### Community
 - Public and private study groups
 - Create groups and join with invitation codes
 - Friend search, requests and acceptance
-- Friends-only live study presence
-- Opt-in sharing of group study totals (off by default)
-- Group daily/weekly/monthly leaderboards
+- Friends-only live study presence and current subject when shared
+- Incoming and outgoing friend-request lists with live pending status
+- Friends’ today totals and seven-day daily study reports
+- Group member roster with live studying status, per-member daily reports and daily/weekly/monthly leaderboards
+- Opt-in sharing of group study totals (off by default); private members remain listed without exposing their study totals
+- First Google sign-in offers to use the Google profile name or choose another; display name remains editable in Settings
 
 ### Preferences
 - System theme by default, with manual light/dark options
@@ -49,6 +53,7 @@ A unified study and productivity platform with personal planning, stopwatch/Pomo
 - Persistent Firestore browser cache for faster repeat visits and offline reads
 - Email/password and Google login through the existing DAYROVIA Firebase project
 - Explicit workspace reset with typed confirmation; signed-in resets are synced through Firestore across devices
+- Transactional cloud workspace merges reduce lost updates when web and Android save tasks, checkpoints or sessions close together
 
 ## Technology
 
@@ -115,10 +120,11 @@ From this folder, run:
 npm install
 npm run typecheck
 npm run build
+firebase deploy --only firestore:indexes --project dayrovia-2026
 firebase deploy --only hosting:dayrovia --project dayrovia-2026
 ```
 
-Only deploy `firestore:rules` or `database` when you have intentionally changed and reviewed those rules. A normal website UI or code update does not need a rules deployment.
+This release adds the compound index for sent friend requests. Deploy `firestore:indexes` once before relying on the outgoing-request query. No Firestore or Realtime Database rules changed in this release; do not redeploy rules for this update.
 
 ## Security rules
 
@@ -153,6 +159,8 @@ The native DAYROVIA Android app is a separate Kotlin + Jetpack Compose project. 
 
 ## Current status
 
+Version 1.4.0 coordinates the Friends/Groups/analytics/sync changes with native Android. The website source includes the new Firestore index definition. The changes have not been deployed from this workspace; run the checks and deployment commands above.
+
 This is the editable DAYROVIA website source. It requires the existing `dayrovia-2026` Web App configuration in `.env.local` for account and cloud features. Run the typecheck/build and complete the release checklist before public use.
 
 
@@ -166,3 +174,7 @@ The reset keeps the user's Firebase login, profile, friends and group membership
 ## Account deletion
 
 The Settings page includes a permanent account deletion flow designed for the Firebase Spark plan. It uses the Firebase Web SDK to remove the signed-in user's Authentication account and records the user is permitted to delete, while preserving shared groups for remaining members. It does not require Cloud Functions or a Blaze upgrade. See [ACCOUNT_DELETION.md](./ACCOUNT_DELETION.md) for the security-rule deployment steps, limitations, ownership-transfer behavior, and test checklist.
+
+
+## v1.4.1 friend activity update
+See `FRIEND_ACTIVITY_UPDATE.md` for friend removal and last-studied behavior.

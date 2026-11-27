@@ -3,11 +3,11 @@ import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, BookOpen, CalendarDays, Check,
   CheckCheck, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock3, Cloud, Flame,
   Gauge, GraduationCap, Handshake, House, ListChecks, LogIn, LogOut, Menu, Moon, MoreHorizontal,
-  Pause, Play, Plus, Pencil, RefreshCw, Search, Settings, ShieldCheck, Sparkles, Sun, Target,
+  Pause, Play, Plus, RefreshCw, Search, Settings, ShieldCheck, Sparkles, Sun, Target,
   Timer, Users, X, Zap, ChartNoAxesCombined, LockKeyhole, UserRoundPlus, CircleDot, Trash2,
 } from 'lucide-react';
 import { useAppStore, todayKey, addDays, dateFromKey, makeId, activeDuration, completeActiveSession } from './store';
-import type { AppData, ActiveSession, DailyTask, StudyGroup, Subject, StudySession, TimerMode } from './types';
+import type { AppData, ActiveSession, DailyTask, StudyGroup, Subject, TimerMode, FriendProfile } from './types';
 import './styles.css';
 import { isAccountDeletionPending } from './firebase';
 
@@ -210,6 +210,7 @@ function AppShell() {
       {navItems.map((item) => { const Icon = item.icon; return <button key={item.id} className={cx(page === item.id && 'active')} onClick={() => setPage(item.id)}><Icon size={19}/><span>{item.id === 'community' ? 'Groups' : item.id === 'plan' ? 'Plan' : item.id === 'stats' ? 'Stats' : item.id === 'study' ? 'Study' : 'Home'}</span>{item.id === 'study' && active && <i className="bottom-live-dot"/>}</button>; })}
     </nav>
     {authOpen && <AuthModal onClose={() => setAuthOpen(false)} />}
+    {store.pendingGoogleName && <GoogleNameChoiceModal suggestedName={store.pendingGoogleName} onSave={store.completeGoogleNameChoice} />}
     {store.toastMessage && <div className="toast-message"><Check size={16}/>{store.toastMessage}</div>}
   </div>;
 }
@@ -274,7 +275,7 @@ function HomePage({ now, onNavigate, onAuth }: { now: number; onNavigate: (page:
       <Card>
         <CardHead title="Weekly study rhythm" subtitle="Your focused hours this week" action={<button className="text-link" onClick={() => onNavigate('stats')}>Full analytics <ArrowRight size={14}/></button>} />
         <div className="weekly-chart">
-          {week.map((day) => <div className="chart-day" key={day.key}><div className="chart-bar-wrap"><div className={cx('chart-bar', day.key === today && 'today')} style={{ height: `${Math.max(4, day.ms / max * 100)}%` }} title={`${formatDuration(day.ms)} studied`}/></div><span>{day.label}</span></div>)}
+          {week.map((day) => <div className="chart-day" key={day.key}><div className="chart-bar-wrap"><div className={cx('chart-bar', day.key === today && 'today')} style={{ height: `${day.ms / max * 100}%` }} title={`${formatDuration(day.ms)} studied`}/></div><span>{day.label}</span></div>)}
         </div>
         <div className="chart-foot"><span><i className="legend-dot"/> Study time</span><strong>{formatDuration(week.reduce((sum, day) => sum + day.ms, 0))} total</strong></div>
       </Card>
@@ -312,9 +313,6 @@ function StudyPage({ now }: { now: number }) {
   const [addingSubject, setAddingSubject] = useState(false);
   const [managingSubjects, setManagingSubjects] = useState(false);
   const [preset, setPreset] = useState(data.pomodoroFocusMinutes);
-  const [editingSession, setEditingSession] = useState<StudySession | null>(null);
-  const [editMinutes, setEditMinutes] = useState('');
-  const [editSubjectId, setEditSubjectId] = useState('');
   const active = data.activeSession;
   const availableSubjects = data.subjects.filter((subject) => !subject.archivedAt);
   const activeMs = activeDuration(active, now);
@@ -372,7 +370,6 @@ function StudyPage({ now }: { now: number }) {
       subjects: current.subjects.map((item) => item.id === subjectIdToRemove ? { ...item, archivedAt: removedAt } : item),
     }));
     setSubjectId((current) => current === subjectIdToRemove ? '' : current);
-    setEditSubjectId((current) => current === subjectIdToRemove ? '' : current);
     toast(`${subject.name} removed. Past sessions are preserved.`);
   }
 
@@ -381,32 +378,6 @@ function StudyPage({ now }: { now: number }) {
     if (subjectId && !availableSubjects.some((subject) => subject.id === subjectId)) setSubjectId('');
   }, [data.subjects, active?.id, subjectId]);
 
-  function openSessionCorrection(session: StudySession) {
-    setEditingSession(session);
-    setEditMinutes(String(Math.max(1, Math.round(session.durationMs / 60_000))));
-    setEditSubjectId(session.subjectId);
-  }
-  function saveSessionCorrection(event: React.FormEvent) {
-    event.preventDefault();
-    if (!editingSession) return;
-    const minutes = Number(editMinutes);
-    if (!Number.isFinite(minutes) || !Number.isInteger(minutes) || minutes < 1 || minutes > 720) {
-      toast('Enter a whole duration between 1 and 720 minutes.');
-      return;
-    }
-    const subject = data.subjects.find((item) => item.id === editSubjectId);
-    if (!subject) { toast('Choose a valid subject.'); return; }
-    const nowAt = Date.now();
-    const durationMs = minutes * 60_000;
-    update((current) => ({
-      ...current,
-      sessions: current.sessions.map((session) => session.id === editingSession.id
-        ? { ...session, subjectId: subject.id, subjectName: subject.name, durationMs, endedAt: session.startedAt + durationMs, updatedAt: nowAt }
-        : session),
-    }));
-    setEditingSession(null);
-    toast('Study session corrected. Your analytics have been updated.');
-  }
   const canSwitch = !active;
 
   return <>
@@ -438,8 +409,7 @@ function StudyPage({ now }: { now: number }) {
       </div>
     </div>
     <Card className="session-history-card"><CardHead title="Recent sessions" subtitle="Your latest completed focus blocks" action={<span className="subtle-count">{data.sessions.filter((session) => session.status === 'completed' && session.phase === 'focus').length} total sessions</span>}/>
-      {recent.length ? <div className="session-table"><div className="session-row session-head"><span>SUBJECT</span><span>DATE</span><span>MODE</span><span>DURATION</span></div>{recent.map((session) => <div className="session-row" key={session.id}><div className="session-subject"><i style={{ background: data.subjects.find((subject) => subject.id === session.subjectId)?.color || '#8B6AF5' }}/><strong>{session.subjectName}</strong></div><span>{dateLabel(todayKey(new Date(session.startedAt)), { day: 'numeric', month: 'short' })}</span><span>{session.mode === 'pomodoro' ? 'Pomodoro' : 'Stopwatch'}</span><div className="session-row-actions"><strong>{formatDuration(session.durationMs)}</strong><button className="icon-button tiny" aria-label={`Adjust ${session.subjectName} session`} title="Adjust session" onClick={() => openSessionCorrection(session)}><Pencil size={13}/></button></div></div>)}</div> : <EmptyInline icon={Clock3} title="Your session history will appear here" action="Start a focus session" onClick={() => startSession()}/>}</Card>
-    {editingSession && <Modal title="Adjust study session" subtitle="Correct a saved session. Changes update your study statistics." onClose={() => setEditingSession(null)}><form className="modal-form" onSubmit={saveSessionCorrection}><label>Subject<select value={editSubjectId} onChange={(event) => setEditSubjectId(event.target.value)}>{data.subjects.map((subject) => <option value={subject.id} key={subject.id}>{subject.name}</option>)}</select></label><label>Duration in minutes<input type="number" min="1" max="720" step="1" required value={editMinutes} onChange={(event) => setEditMinutes(event.target.value)}/></label><p className="helper-note"><ShieldCheck size={14}/> Duration is limited to 12 hours per session to prevent accidental oversized entries.</p><div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setEditingSession(null)}>Cancel</button><button className="button button-primary"><Check size={15}/> Save correction</button></div></form></Modal>}
+      {recent.length ? <div className="session-table"><div className="session-row session-head"><span>SUBJECT</span><span>DATE</span><span>MODE</span><span>DURATION</span></div>{recent.map((session) => <div className="session-row" key={session.id}><div className="session-subject"><i style={{ background: data.subjects.find((subject) => subject.id === session.subjectId)?.color || '#8B6AF5' }}/><strong>{session.subjectName}</strong></div><span>{dateLabel(todayKey(new Date(session.startedAt)), { day: 'numeric', month: 'short' })}</span><span>{session.mode === 'pomodoro' ? 'Pomodoro' : 'Stopwatch'}</span><div className="session-row-actions"><strong>{formatDuration(session.durationMs)}</strong></div></div>)}</div> : <EmptyInline icon={Clock3} title="Your session history will appear here" action="Start a focus session" onClick={() => startSession()}/>}</Card>
   </>;
 }
 
@@ -526,7 +496,8 @@ function StatsPage({ now, onNavigate }: { now: number; onNavigate: (page: PageId
   const monthMs = data.sessions.filter((session) => session.startedAt >= monthStart && session.status === 'completed' && session.phase === 'focus').reduce((sum, session) => sum + session.durationMs, 0) + (activeStartDay && data.activeSession!.startedAt >= monthStart ? activeFocusMs : 0);
   const totalMs = data.sessions.filter((session) => session.status === 'completed' && session.phase === 'focus').reduce((sum, session) => sum + session.durationMs, 0) + activeFocusMs;
   const subjectStats = data.subjects.map((subject) => ({ subject, ms: data.sessions.filter((session) => session.subjectId === subject.id && session.status === 'completed' && session.phase === 'focus').reduce((sum, session) => sum + session.durationMs, 0) + (data.activeSession?.subjectId === subject.id ? activeFocusMs : 0) })).sort((a, b) => b.ms - a.ms);
-  const max = Math.max(1, ...week.map((item) => item.ms));
+  const max = Math.max(3_600_000, Math.ceil(Math.max(0, ...week.map((item) => item.ms)) / 3_600_000) * 3_600_000);
+  const chartTicks = [3, 2, 1, 0].map((step) => Math.round(max * step / 3));
   const streaks = streakStats(data);
   const studyStreaks = studyStreakStats(data);
   const days = Array.from({ length: 84 }, (_, index) => { const date = new Date(now); date.setDate(date.getDate() - (83 - index)); const key = dayKey(date); return { key, ms: studyMsForDate(data, key) + (key === activeStartDay ? activeFocusMs : 0), cp: checkpoint(data, key) }; });
@@ -541,7 +512,7 @@ function StatsPage({ now, onNavigate }: { now: number; onNavigate: (page: PageId
   return <>
     <PageHeader eyebrow="THE BIGGER PICTURE" title="Analytics" description="Look back at the effort you've put in. Then keep going." action={<span className="date-mode-pill editable">ALL TIME + THIS WEEK</span>} />
     <div className="metrics-grid stats-metrics"><MetricCard icon={Timer} label="Today" value={formatDuration(todayMs)} caption="Focused time today"/><MetricCard icon={ChartNoAxesCombined} label="This week" value={formatDuration(weeklyMs)} caption="Monday to Sunday" tone="blue"/><MetricCard icon={CalendarDays} label="This month" value={formatDuration(monthMs)} caption="Month-to-date focus" tone="green"/><MetricCard icon={Clock3} label="All time" value={formatDuration(totalMs)} caption="Total focused time" tone="violet"/><MetricCard icon={Flame} label="Best task streak" value={`${streaks.best} days`} caption={`${streaks.current} days currently active`} tone="orange"/><MetricCard icon={Gauge} label="Average per day" value={formatDuration(avg)} caption="Across days with sessions" tone="blue"/><MetricCard icon={Zap} label="Longest session" value={formatDuration(longest)} caption={`${data.sessions.length} saved sessions`} tone="green"/><MetricCard icon={Flame} label="Study-day streak" value={`${studyStreaks.current} days`} caption={`Best: ${studyStreaks.best} days`} tone="orange"/></div>
-    <div className="stats-layout"><Card><CardHead title="Study hours this week" subtitle="Daily focused time" action={<strong className="card-total">{formatDuration(weeklyMs)}</strong>}/><div className="weekly-chart large-chart">{week.map((day) => <div className="chart-day" key={day.key}><div className="chart-value">{day.ms ? formatDuration(day.ms) : '—'}</div><div className="chart-bar-wrap"><div className={cx('chart-bar', day.key === today && 'today')} style={{ height: `${Math.max(3, day.ms / max * 100)}%` }}/></div><span>{day.label}</span></div>)}</div><div className="comparison-line"><span>{weeklyMs >= prevWeek ? <ArrowUpRight size={15}/> : <ArrowDownRight size={15}/>} {prevWeek ? `${Math.round(Math.abs(weeklyMs - prevWeek) / prevWeek * 100)}%` : '—'} vs last week</span><strong>{formatDuration(weeklyMs - prevWeek)} {weeklyMs >= prevWeek ? 'more' : 'less'}</strong></div></Card>
+    <div className="stats-layout"><Card><CardHead title="Study hours this week" subtitle="Daily focused time · true linear scale" action={<strong className="card-total">{formatDuration(weeklyMs)}</strong>}/><div className="weekly-chart-frame"><div className="chart-y-axis">{chartTicks.map((tick) => <span key={tick}>{(tick / 3_600_000).toFixed(tick % 3_600_000 ? 1 : 0)}h</span>)}</div><div className="weekly-chart large-chart">{week.map((day) => <div className="chart-day" key={day.key}><div className="chart-value">{day.ms ? formatDuration(day.ms) : '—'}</div><div className="chart-bar-wrap"><div className={cx('chart-bar', day.key === today && 'today')} style={{ height: `${day.ms / max * 100}%` }}/></div><span>{day.label}</span></div>)}</div></div><div className="comparison-line"><span>{weeklyMs >= prevWeek ? <ArrowUpRight size={15}/> : <ArrowDownRight size={15}/>} {prevWeek ? `${Math.round(Math.abs(weeklyMs - prevWeek) / prevWeek * 100)}%` : '—'} vs last week</span><strong>{formatDuration(weeklyMs - prevWeek)} {weeklyMs >= prevWeek ? 'more' : 'less'}</strong></div></Card>
       <Card><CardHead title="Subject distribution" subtitle="Your most studied subjects"/>{subjectStats.some((item) => item.ms > 0) ? <div className="distribution-list">{subjectStats.filter((item) => item.ms > 0).slice(0, 7).map(({ subject, ms }) => <div className="distribution-row" key={subject.id}><div className="distribution-name"><i style={{ background: subject.color }}/><span>{subject.name}</span></div><div className="distribution-track"><i style={{ width: `${totalMs ? ms / totalMs * 100 : 0}%`, background: subject.color }}/></div><strong>{formatDuration(ms)}</strong></div>)}</div> : <EmptyInline icon={BookOpen} title="No subject data yet" action="Start tracking time" onClick={() => onNavigate('study')}/>}</Card></div>
     <Card className="heatmap-card"><CardHead title="Consistency map" subtitle="Your last 12 weeks of focused study" action={<span className="heatmap-legend"><i className="heat-0"/><i className="heat-1"/><i className="heat-2"/><i className="heat-3"/> More</span>}/><div className="heatmap-grid">{days.map((day) => <div key={day.key} className={cx('heat-cell', day.ms > 0 && day.ms < 3600_000 && 'heat-1', day.ms >= 3600_000 && day.ms < 7200_000 && 'heat-2', day.ms >= 7200_000 && 'heat-3')} title={`${day.key}: ${formatDuration(day.ms)} study time${day.cp.total ? ` · ${day.cp.done}/${day.cp.total} tasks` : ''}`}/>)}</div><div className="heatmap-foot"><span>{completedDays} complete checkpoints in the last 12 weeks</span><span>{totalTasks} recurring tasks created</span></div></Card>
     <div className="stats-layout"><Card><CardHead title="Productivity snapshot" subtitle="Your Dayrovia planning activity"/><div className="productivity-stats"><div><strong>{doneTasks}</strong><span>Task completions</span></div><div><strong>{streaks.best}</strong><span>Best streak days</span></div><div><strong>{totalTasks}</strong><span>Recurring tasks</span></div></div></Card><Card><CardHead title="Your next step" subtitle="Turn insight into action"/><div className="next-step"><div className="next-step-icon"><Sparkles size={20}/></div><div><strong>{weeklyMs ? 'Keep your rhythm consistent' : 'Start with one focused session'}</strong><p>{weeklyMs ? 'A little progress each day compounds into meaningful results.' : 'Choose a subject, start the timer and record your first study block.'}</p></div></div></Card></div>
@@ -594,8 +565,11 @@ function CommunityPage({ onAuth }: { onAuth: () => void }) {
     </> : <>
       <div className="community-actions"><div><h2>Your friends</h2><p>See who's focused and send a little encouragement.</p></div></div>
       {store.isRegistered && <Card className="friend-search-card"><form className="friend-search-form" onSubmit={searchFriend}><Search size={18}/><input placeholder="Find a friend by their @handle" value={friendHandle} onChange={(event) => setFriendHandle(event.target.value)}/><button className="button button-primary button-sm" disabled={searching || !friendHandle.trim()}>{searching ? 'Searching…' : 'Search'}</button></form>{friendResults.length > 0 && <div className="search-results">{friendResults.map((person) => <div className="friend-row" key={person.uid}><Avatar name={person.displayName}/><div className="friend-row-info"><strong>{person.displayName}</strong><span>@{person.handle}</span></div><button className="button button-secondary button-sm" onClick={() => addFriend(person.uid)}><UserRoundPlus size={14}/> Add</button></div>)}</div>}</Card>}
-      {store.incomingRequests.length > 0 && <Card><CardHead title="Friend requests" subtitle="People who want to study alongside you"/>{store.incomingRequests.map((request) => <div className="friend-row" key={request.fromUid}><Avatar name={request.fromName}/><div className="friend-row-info"><strong>{request.fromName}</strong><span>Wants to connect</span></div><button className="button button-primary button-sm" onClick={() => accept(request.fromUid)}><Check size={14}/> Accept</button></div>)}</Card>}
-      {store.friends.length ? <Card><CardHead title="Your study circle" subtitle={`${store.friends.length} connected friends`}/>{store.friends.map((friend) => <div className="friend-row" key={friend.uid}><Avatar name={friend.displayName}/><div className="friend-row-info"><strong>{friend.displayName}</strong><span>{friend.activityPrivate ? 'Activity hidden' : friend.isStudying ? friend.currentSubject || 'Studying now' : 'Not studying right now'}</span></div><div className={cx('presence-indicator', friend.isStudying && 'online')}/><strong className="friend-minutes">{Math.round(friend.todayMinutes || 0)}m today</strong></div>)}</Card> : <Card className="empty-community"><div className="community-empty-icon"><Handshake size={25}/></div><h3>Your study circle starts here</h3><p>Search for friends by their DAYROVIA handle. Friend activity is only shared according to each person's privacy setting.</p></Card>}
+      <Card className="friend-requests-card"><CardHead title="Friend requests" subtitle="Received requests appear here. Requests you send are tracked below." action={<span className="subtle-count">{store.incomingRequests.length} received · {store.outgoingRequests.length} sent</span>}/>
+        <div className="request-columns"><div><strong className="request-column-title">Received</strong>{store.incomingRequests.length ? store.incomingRequests.map((request) => <div className="friend-row" key={request.fromUid}><Avatar name={request.fromName}/><div className="friend-row-info"><strong>{request.fromName}</strong><span>Sent you a friend request</span></div><button className="button button-primary button-sm" onClick={() => accept(request.fromUid)}><Check size={14}/> Accept</button></div>) : <p className="muted">No incoming requests right now.</p>}</div>
+        <div><strong className="request-column-title">Sent · awaiting response</strong>{store.outgoingRequests.length ? store.outgoingRequests.map((request) => <div className="friend-row" key={request.toUid}><Avatar name={request.toName}/><div className="friend-row-info"><strong>{request.toName}</strong><span>Request sent · waiting for approval</span></div><span className="pending-request-pill">Pending</span></div>) : <p className="muted">You haven't sent any pending requests.</p>}</div></div>
+      </Card>
+      {store.friends.length ? <Card><CardHead title="Your study circle" subtitle={`${store.friends.length} connected friends · daily activity is shown when shared`}/>{store.friends.map((friend) => <FriendStudyRow friend={friend} key={friend.uid}/>)}</Card> : <Card className="empty-community"><div className="community-empty-icon"><Handshake size={25}/></div><h3>Your study circle starts here</h3><p>Search for friends by their DAYROVIA handle. Friend activity is only shared according to each person's privacy setting.</p></Card>}
     </>}
     {communityError && <div className="inline-error">{communityError}</div>}
     {groupModal === 'create' && <Modal title="Create a study group" onClose={() => { setGroupModal(null); setCommunityError(''); }}><form className="modal-form" onSubmit={handleCreateGroup}><label>Group name<input autoFocus value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="e.g. GATE 2028 Warriors" maxLength={50} required/></label><label>Description<input value={groupDescription} onChange={(event) => setGroupDescription(event.target.value)} placeholder="What is this group working towards?" maxLength={120}/></label><label>Group visibility<select value={visibility} onChange={(event) => setVisibility(event.target.value as 'public' | 'private')}><option value="private">Private · invite code required</option><option value="public">Public · discoverable by everyone</option></select></label><label>Shared daily study goal (hours)<input type="number" min="1" max="24" step="0.5" value={groupGoalHours} onChange={(event) => setGroupGoalHours(event.target.value)} required/></label><p className="helper-note"><ShieldCheck size={14}/> Group membership doesn't automatically expose your live study activity.</p>{communityError && <div className="inline-error">{communityError}</div>}<div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setGroupModal(null)}>Cancel</button><button className="button button-primary" disabled={!groupName.trim()}>Create group</button></div></form></Modal>}
@@ -614,34 +588,75 @@ function GroupCard({ group, mine, onJoin, onOpen }: { group: StudyGroup; mine?: 
 function GroupDetailModal({ group, onClose }: { group: StudyGroup; onClose: () => void }) {
   const store = useAppStore();
   const [period, setPeriod] = useState<'todayMinutes' | 'weekMinutes' | 'monthMinutes'>('todayMinutes');
-  const [members, setMembers] = useState<Array<{ uid: string; displayName: string; handle: string; todayMinutes: number; weekMinutes: number; monthMinutes: number }>>([]);
+  const [members, setMembers] = useState<Array<FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number; dailyMinutes: Record<string, number>; statsShared: boolean }>>([]);
+  const [expandedUid, setExpandedUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   useEffect(() => {
     let alive = true;
-    setLoading(true);
-    store.loadGroupBoard(group.id).then((rows) => { if (alive) setMembers(rows.sort((a,b) => b.todayMinutes - a.todayMinutes)); })
-      .catch((e) => { if (alive) setError(e instanceof Error ? e.message : 'Could not load leaderboard.'); })
-      .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
-  }, [group.id]);
-  const total = members.reduce((sum, member) => sum + (member[period] || 0), 0);
-  const todayGroupMinutes = members.reduce((sum, member) => sum + (member.todayMinutes || 0), 0);
+    let busy = false;
+    const loadMembers = async (initial = false) => {
+      if (busy) return;
+      busy = true;
+      if (initial && alive) setLoading(true);
+      try {
+        const rows = await store.loadGroupBoard(group.id, group.memberUids || []);
+        if (alive) { setMembers(rows.sort((a, b) => b.todayMinutes - a.todayMinutes)); setError(''); }
+      } catch (e) {
+        if (alive) setError(e instanceof Error ? e.message : 'Could not load group members.');
+      } finally {
+        busy = false;
+        if (alive && initial) setLoading(false);
+      }
+    };
+    void loadMembers(true);
+    const timer = window.setInterval(() => void loadMembers(false), 20_000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [group.id, (group.memberUids || []).join(','), store.loadGroupBoard]);
+  const total = members.reduce((sum, member) => sum + (member.statsShared ? member[period] || 0 : 0), 0);
+  const todayGroupMinutes = members.reduce((sum, member) => sum + (member.statsShared ? member.todayMinutes || 0 : 0), 0);
   const dailyGoalMinutes = group.dailyGoalMinutes || 600;
   const groupGoalPercent = Math.min(100, Math.round(todayGroupMinutes / dailyGoalMinutes * 100));
   const periodLabel = period === 'todayMinutes' ? 'today' : period === 'weekMinutes' ? 'this week' : 'this month';
-  const connectedFriends = new Map(store.friends.map((friend) => [friend.uid, friend]));
   async function copyInvite() {
     try { await navigator.clipboard.writeText(group.inviteCode); store.toast('Invite code copied.'); }
     catch { store.toast(`Invite code: ${group.inviteCode}`); }
   }
+  const recentDates = Array.from({ length: 7 }, (_, index) => addDays(todayKey(), index - 6));
   return <Modal title={group.name} subtitle={group.description || 'Your shared study space'} onClose={onClose}>
-    <div className="group-detail-summary"><div><span className="field-label">MEMBERS</span><strong>{group.memberUids?.length || 1}</strong></div><div><span className="field-label">GROUP STUDY TIME</span><strong>{formatDuration(total * 60_000)}</strong><small>{periodLabel}</small></div><div><span className="field-label">VISIBILITY</span><strong className="visibility-badge">{group.visibility.toUpperCase()}</strong></div></div>
+    <div className="group-detail-summary"><div><span className="field-label">MEMBERS</span><strong>{group.memberUids?.length || 1}</strong></div><div><span className="field-label">SHARED STUDY TIME</span><strong>{formatDuration(total * 60_000)}</strong><small>{periodLabel}</small></div><div><span className="field-label">VISIBILITY</span><strong className="visibility-badge">{group.visibility.toUpperCase()}</strong></div></div>
     <div className="group-invite-strip"><div><span>INVITATION CODE</span><strong>{group.inviteCode}</strong></div><button className="button button-secondary button-sm" onClick={copyInvite}>Copy code</button></div>
-    <div className="group-goal-progress"><div><span>SHARED DAILY GOAL</span><strong>{formatDuration(todayGroupMinutes * 60_000)} / {formatDuration(dailyGoalMinutes * 60_000)}</strong></div><div className="progress-track"><i style={{ width: `${groupGoalPercent}%` }}/></div><small>{groupGoalPercent}% of the group's daily target</small></div>
+    <div className="group-goal-progress"><div><span>SHARED DAILY GOAL</span><strong>{formatDuration(todayGroupMinutes * 60_000)} / {formatDuration(dailyGoalMinutes * 60_000)}</strong></div><div className="progress-track"><i style={{ width: `${groupGoalPercent}%` }}/></div><small>{groupGoalPercent}% of the group's daily target · excluding members who keep stats private</small></div>
     <div className="leaderboard-tabs"><button className={period === 'todayMinutes' ? 'active' : ''} onClick={() => setPeriod('todayMinutes')}>Today</button><button className={period === 'weekMinutes' ? 'active' : ''} onClick={() => setPeriod('weekMinutes')}>This week</button><button className={period === 'monthMinutes' ? 'active' : ''} onClick={() => setPeriod('monthMinutes')}>This month</button></div>
-    {loading ? <div className="community-loading"><RefreshCw size={17}/> Loading group stats…</div> : error ? <div className="inline-error">{error}</div> : members.length ? <div className="leaderboard-list">{[...members].sort((a,b) => b[period] - a[period]).map((member,index) => { const friend = connectedFriends.get(member.uid); return <div className="leaderboard-row" key={member.uid}><span className="leaderboard-rank">{index+1}</span><Avatar name={member.displayName || member.handle}/><div className="friend-row-info"><strong>{member.displayName || 'DAYROVIA member'}</strong><span>@{member.handle}{friend?.isStudying ? ` · Studying ${friend.currentSubject || ''}` : ''}</span></div><strong className="leaderboard-time">{formatDuration((member[period] || 0) * 60_000)}</strong></div>; })}</div> : <div className="community-loading"><Users size={19}/> Study stats will appear after group members complete and sync sessions.</div>}
-    <p className="helper-note"><ShieldCheck size={14}/> The leaderboard shows opted-in study totals. Live study status is visible only to accepted friends.</p>
+    <div className="group-member-list-heading"><strong>All group members</strong><span>{members.length} people</span></div>
+    {loading ? <div className="community-loading"><RefreshCw size={17}/> Loading group members…</div> : error ? <div className="inline-error">{error}</div> : members.length ? <div className="leaderboard-list">{[...members].sort((a,b) => (b.statsShared ? b[period] : -1) - (a.statsShared ? a[period] : -1)).map((member,index) => <div className="leaderboard-member-wrap" key={member.uid}>
+      <button className="leaderboard-row leaderboard-row-button" onClick={() => setExpandedUid((current) => current === member.uid ? null : member.uid)} aria-expanded={expandedUid === member.uid}>
+        <span className="leaderboard-rank">{member.statsShared ? index+1 : '–'}</span><Avatar name={member.displayName || member.handle}/><div className="friend-row-info"><strong>{member.displayName || 'DAYROVIA member'}{member.uid === store.user?.uid ? ' · You' : ''}</strong><span>@{member.handle}{member.activityPrivate ? ' · Live activity hidden' : member.isStudying ? ` · Studying now${member.currentSubject ? ` · ${member.currentSubject}` : ''}` : member.lastStudiedAt ? ` · Last studied ${new Date(member.lastStudiedAt).toLocaleString()}` : ''}</span></div><div className="group-member-trailing">{member.statsShared ? <strong className="leaderboard-time">{formatDuration((member[period] || 0) * 60_000)}</strong> : <span className="private-stats-label">Not sharing stats</span>}<ChevronDown size={15}/></div>
+      </button>
+      {expandedUid === member.uid && <div className="member-daily-report">{member.statsShared ? <><div className="member-daily-heading"><strong>Daily study · last 7 days</strong><span>{Math.round(member.todayMinutes)} min today</span></div><div className="member-daily-bars">{recentDates.map((date) => { const minutes = Number(member.dailyMinutes?.[date] || 0); const maxMinutes = Math.max(1, ...recentDates.map((key) => Number(member.dailyMinutes?.[key] || 0))); return <div className="member-daily-day" key={date}><strong>{minutes ? formatDuration(minutes * 60_000) : '—'}</strong><div><i style={{ height: `${minutes / maxMinutes * 100}%` }}/></div><span>{dateFromKey(date).toLocaleDateString(undefined, { weekday: 'short' })}</span></div>; })}</div></> : <p className="helper-note"><ShieldCheck size={14}/> This member hasn't enabled group study-stat sharing. Their study totals and daily report stay private.</p>}
+        <div className="member-live-line"><span className={cx('presence-indicator', member.isStudying && 'online')}/>{member.activityPrivate ? 'Live activity hidden' : member.isStudying ? `Studying now${member.currentSubject ? ` · ${member.currentSubject}` : ''}` : 'Not currently studying'}</div></div>}
+      </div>)}</div> : <div className="community-loading"><Users size={19}/> No member profiles are available yet.</div>}
+    <p className="helper-note"><ShieldCheck size={14}/> Group members are listed even when they keep study totals private. Daily statistics and live study status are shown only when a member has enabled group sharing and friends visibility.</p>
+  </Modal>;
+}
+
+function FriendStudyRow({ friend }: { friend: FriendProfile }) {
+  const [expanded, setExpanded] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const store = useAppStore();
+  async function remove() { if (!window.confirm(`Remove ${friend.displayName} from your friends?`)) return; setRemoving(true); try { await store.removeFriend(friend.uid); } catch (error) { store.toast(error instanceof Error ? error.message : 'Could not remove friend.'); } finally { setRemoving(false); } }
+  const dates = Array.from({ length: 7 }, (_, index) => addDays(todayKey(), index - 6));
+  const maxMinutes = Math.max(1, ...dates.map((date) => Number(friend.dailyMinutes?.[date] || 0)));
+  return <div className="friend-study-row-wrap">
+    <div className="friend-row"><Avatar name={friend.displayName}/><div className="friend-row-info"><strong>{friend.displayName}</strong><span>{friend.activityPrivate ? 'Live activity hidden' : friend.isStudying ? `Studying now${friend.currentSubject ? ` · ${friend.currentSubject}` : ''}` : friend.lastStudiedAt ? `Last studied ${new Date(friend.lastStudiedAt).toLocaleString()}` : 'No study session yet'}</span></div><div className={cx('presence-indicator', friend.isStudying && 'online')}/><strong className="friend-minutes">{friend.activityPrivate || friend.statsShared === false ? 'Private' : `${Math.round(friend.todayMinutes || 0)}m today`}</strong><button className="button button-quiet button-sm" onClick={() => setExpanded((value) => !value)}>{expanded ? 'Hide days' : 'Daily report'}</button><button className="button button-quiet button-sm" disabled={removing} onClick={remove}>{removing ? 'Removing…' : 'Remove friend'}</button></div>
+    {expanded && <div className="friend-daily-report">{friend.activityPrivate || friend.statsShared === false ? <p className="helper-note"><ShieldCheck size={14}/> This friend has hidden study activity.</p> : <><div className="member-daily-heading"><strong>Daily study · last 7 days</strong><span>Today: {Math.round(friend.todayMinutes || 0)} min</span></div><div className="member-daily-bars">{dates.map((date) => { const minutes = Number(friend.dailyMinutes?.[date] || 0); return <div className="member-daily-day" key={date}><strong>{minutes ? formatDuration(minutes * 60_000) : '—'}</strong><div><i style={{ height: `${minutes / maxMinutes * 100}%` }}/></div><span>{dateFromKey(date).toLocaleDateString(undefined, { weekday: 'short' })}</span></div>; })}</div></>}</div>}
+  </div>;
+}
+
+function GoogleNameChoiceModal({ suggestedName, onSave }: { suggestedName: string; onSave: (name: string) => void }) {
+  const [editedName, setEditedName] = useState(suggestedName);
+  return <Modal title="Choose your DAYROVIA name" subtitle="We found a name on your Google account. Use it or change how you appear to friends." onClose={() => onSave(suggestedName)}>
+    <div className="modal-form"><div className="google-name-suggestion"><GoogleGlyph/><div><strong>{suggestedName}</strong><span>Google account name</span></div></div><label>Display name<input autoFocus value={editedName} onChange={(event) => setEditedName(event.target.value)} maxLength={40} placeholder="Your display name"/></label><div className="modal-actions"><button className="button button-secondary" onClick={() => onSave(suggestedName)}>Use Google name</button><button className="button button-primary" onClick={() => onSave(editedName)} disabled={!editedName.trim()}>Save edited name</button></div></div>
   </Modal>;
 }
 
@@ -688,7 +703,7 @@ function SettingsPage({ onAuth }: { onAuth: () => void }) {
       <Card><CardHead title="Your profile" subtitle="How you appear across DAYROVIA"/><div className="profile-edit-row"><div className="avatar profile-avatar-large">{(name || store.user?.displayName || 'D').slice(0,1).toUpperCase()}</div><div className="profile-edit-fields"><label>Display name<input value={name} onChange={(event) => setName(event.target.value)} placeholder="Your name" maxLength={40}/></label>{store.isRegistered && <div className="account-email"><span>Signed in as</span><strong>{store.user?.email || 'Google account'}</strong></div>}</div></div>{store.isRegistered && <div className="handle-note"><span>Your DAYROVIA handle</span><strong>@{store.user?.uid.slice(0,8).toLowerCase()}</strong><button className="text-link" onClick={() => { navigator.clipboard?.writeText(store.user?.uid.slice(0,8).toLowerCase() || '').then(() => store.toast('Handle copied.')).catch(() => store.toast(`Your handle is @${store.user?.uid.slice(0,8).toLowerCase()}`)); }}>Copy handle</button></div>}<div className="modal-actions"><button className="button button-primary" onClick={save}>Save profile</button></div></Card>
       <Card><CardHead title="Appearance" subtitle="By default, DAYROVIA follows your device setting"/><div className="theme-options">{(['system', 'light', 'dark'] as const).map((theme) => <button key={theme} className={cx('theme-option', store.data.theme === theme && 'selected')} onClick={() => store.update((current) => ({ ...current, theme }))}>{theme === 'system' ? <Settings size={18}/> : theme === 'light' ? <Sun size={18}/> : <Moon size={18}/>}<strong>{theme[0].toUpperCase() + theme.slice(1)}</strong><span>{theme === 'system' ? 'Use device appearance' : theme === 'light' ? 'Always use light mode' : 'Always use dark mode'}</span>{store.data.theme === theme && <Check size={16} className="theme-check"/>}</button>)}</div></Card>
       <Card><CardHead title="Study preferences" subtitle="Choose defaults for your focus sessions"/><div className="settings-input-grid"><label>Pomodoro focus (minutes)<input type="number" min="1" max="180" value={focus} onChange={(event) => setFocus(event.target.value)}/></label><label>Break duration (minutes)<input type="number" min="1" max="60" value={rest} onChange={(event) => setRest(event.target.value)}/></label></div><div className="setting-line"><div><strong>Auto-start breaks</strong><span>Automatically start your break after a focus block</span></div><button className={cx('toggle', store.data.autoStartBreak && 'on')} role="switch" aria-checked={store.data.autoStartBreak} onClick={() => store.update((current) => ({ ...current, autoStartBreak: !current.autoStartBreak }))}><i/></button></div><div className="modal-actions"><button className="button button-primary" onClick={save}>Save preferences</button>{saved && <span className="saved-inline"><Check size={14}/> Saved</span>}</div></Card>
-      <Card><CardHead title="Group statistics" subtitle="Choose whether your study totals appear on group leaderboards"/><div className="setting-line"><div><strong>Share study totals with groups</strong><span>Daily, weekly and monthly totals. Live status remains friends-only.</span></div><button className={cx('toggle', store.data.shareStatsWithGroups && 'on')} role="switch" aria-checked={store.data.shareStatsWithGroups} onClick={() => store.update((current) => ({ ...current, shareStatsWithGroups: !current.shareStatsWithGroups }))}><i/></button></div></Card>
+      <Card><CardHead title="Group statistics" subtitle="Choose whether your study totals appear on group leaderboards"/><div className="setting-line"><div><strong>Share study totals with groups</strong><span>Requires Friends visibility and this separate opt-in. Members who do not share remain listed with private statistics.</span></div><button className={cx('toggle', store.data.shareStatsWithGroups && 'on')} role="switch" aria-checked={store.data.shareStatsWithGroups} onClick={() => store.update((current) => ({ ...current, shareStatsWithGroups: !current.shareStatsWithGroups }))}><i/></button></div></Card>
       <Card><CardHead title="Privacy" subtitle="Control who can see your live study activity"/><div className="privacy-options"><label className={cx(store.data.visibility === 'friends' && 'selected')}><input type="radio" name="visibility" checked={store.data.visibility === 'friends'} onChange={() => store.update((current) => ({ ...current, visibility: 'friends' }))}/><div><strong>Friends</strong><span>Only accepted friends can see when you're studying and your current subject.</span></div><Users size={18}/></label><label className={cx(store.data.visibility === 'private' && 'selected')}><input type="radio" name="visibility" checked={store.data.visibility === 'private'} onChange={() => store.update((current) => ({ ...current, visibility: 'private' }))}/><div><strong>Private</strong><span>Hide your live study activity from other users.</span></div><LockKeyhole size={18}/></label></div></Card>
     </div><div className="settings-side"><Card><div className="account-card-icon"><ShieldCheck size={22}/></div><h3>{store.isRegistered ? 'Your account is connected' : 'Using DAYROVIA as a guest'}</h3><p>{store.isRegistered ? 'Your progress is synced to your DAYROVIA account and can be accessed on other devices.' : store.firebaseReady ? 'Your personal progress is saved in this browser. Create a DAYROVIA account to back it up and unlock friends and groups.' : 'Guest mode is ready. Add credentials from your new DAYROVIA Firebase project to enable accounts and cloud sync.'}</p>{store.isRegistered ? <button className="button button-secondary full-width" onClick={store.signOutUser}><LogOut size={15}/> Sign out</button> : <button className="button button-primary full-width" onClick={onAuth}>{store.firebaseReady ? 'Create free account' : 'Firebase setup'} <ArrowRight size={15}/></button>}</Card><Card><CardHead title="Data & sync"/><div className="data-status"><div className={cx('status-dot', store.syncState)}/><div><strong>{store.syncState === 'synced' ? 'Cloud sync active' : store.syncState === 'syncing' ? 'Saving your changes' : store.syncState === 'error' ? 'Cloud sync unavailable' : 'Saved on this device'}</strong><span>{store.isRegistered ? 'Your latest changes are stored for your account.' : 'Guest data stays on this device until you create an account.'}</span></div></div>{store.isRegistered && store.syncState === 'error' && !accountDeletionPending && <button className="button button-secondary button-sm sync-retry" onClick={store.retrySync}><RefreshCw size={14}/> Retry cloud sync</button>}<div className="data-note"><ShieldCheck size={15}/> DAYROVIA uses its own Firebase project and data. It does not connect to another app's accounts or database.</div></Card><Card><CardHead title="Reset workspace" subtitle="Start fresh without creating a new account"/><p className="reset-description">Clear all tasks, subjects, daily checkpoints, completed study sessions, active timers, goals and app preferences. For signed-in accounts, the reset is also saved to Firebase so your other devices are cleared when they sync.</p><p className="reset-retained">Your login account, friends and group memberships will remain. This does not delete your DAYROVIA account.</p><button className="button button-danger full-width" disabled={accountDeletionPending} onClick={() => { setResetPhrase(''); setResetError(''); setResetOpen(true); }}><Trash2 size={15}/> Reset all workspace data</button></Card>{store.isRegistered && <Card><CardHead title="Delete account" subtitle="Permanently remove your DAYROVIA account"/>{accountDeletionPending && <div className="inline-error">A previous deletion attempt stopped part-way through. Workspace sync is paused in this browser. Verify again and retry deletion to finish.</div>}<p className="reset-description">Permanently delete your Firebase login, personal workspace, profile, study statistics, friend links, friend requests, created invitations and live-presence records. You will be signed out and cannot recover this account.</p><p className="reset-retained">Shared groups remain for other members. If you own a group, ownership transfers to a remaining member; if you are a member, only your own membership is removed. Other users’ accounts and personal data are not deleted.</p><p className="helper-note">This Spark-plan process runs in your browser. Keep this tab open and stay online until it finishes. A network or permissions error can stop cleanup part-way; your login is deleted last so you can verify and retry.</p><button className="button button-danger full-width" onClick={() => { setDeletePhrase(''); setDeletePassword(''); setDeleteError(''); setDeleteOpen(true); }}><Trash2 size={15}/> {accountDeletionPending ? 'Retry account deletion' : 'Permanently delete account'}</button></Card>}<Card><CardHead title="About DAYROVIA"/><div className="about-brand"><BrandMark compact/><div><strong>DAYROVIA</strong><span>Your day. Your focus. Your journey.</span></div></div><span className="version-label">EARLY ACCESS · VERSION 0.1.0</span></Card></div></div>
     {resetOpen && <Modal title="Reset all workspace data?" subtitle="This action cannot be undone." onClose={() => { if (!resetBusy) setResetOpen(false); }}>

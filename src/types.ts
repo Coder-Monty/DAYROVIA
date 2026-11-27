@@ -92,4 +92,17 @@ export interface FriendProfile {
   isStudying?: boolean;
   activityPrivate?: boolean;
   currentSubject?: string;
+  dailyMinutes?: Record<string, number>;
+  weekMinutes?: number;
+  monthMinutes?: number;
+  statsShared?: boolean;
+  lastStudiedAt?: number;
+}
+
+export interface FriendRequestItem {
+  fromUid: string;
+  fromName: string;
+  toUid?: string;
+  toName?: string;
+  createdAt: number;
 }

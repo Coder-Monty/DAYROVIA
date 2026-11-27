@@ -40,12 +40,13 @@ import {
   setDoc,
   serverTimestamp,
   updateDoc,
+  runTransaction,
   where,
   writeBatch,
   type DocumentReference,
   type Firestore,
 } from 'firebase/firestore';
-import { getDatabase, get, ref, remove, set, onDisconnect, onValue, type Database } from 'firebase/database';
+import { getDatabase, get, ref, remove, set, update, onDisconnect, onValue, type Database } from 'firebase/database';
 import type { AppData, FriendProfile } from './types';
 
 const env = import.meta.env;
@@ -484,9 +485,55 @@ export function watchCloudState(
   );
 }
 
-export async function saveCloudState(uid: string, data: AppData) {
-  if (!db) return;
-  await setDoc(userStateRef(uid), { data, updatedAt: serverTimestamp() }, { merge: true });
+function mergeCloudWorkspace(remote: AppData | null, local: AppData): AppData {
+  if (!remote) return local;
+  if ((local.workspaceResetAt || 0) > (remote.workspaceResetAt || 0)) return local;
+  if ((remote.workspaceResetAt || 0) > (local.workspaceResetAt || 0)) return remote;
+  const mergeById = <T extends { id: string; updatedAt?: number }>(a: T[] = [], b: T[] = []) => {
+    const map = new Map<string, T>();
+    const itemVersion = (item: T) => Number(item.updatedAt ?? (item as any).archivedAt ?? (item as any).createdAt) || 0;
+    [...a, ...b].forEach((item) => {
+      const previous = map.get(item.id);
+      if (!previous || itemVersion(item) >= itemVersion(previous)) map.set(item.id, item);
+    });
+    return [...map.values()];
+  };
+  const checkpoints: AppData['checkpoints'] = { ...(remote.checkpoints || {}) };
+  Object.entries(local.checkpoints || {}).forEach(([date, records]) => {
+    checkpoints[date] = { ...(checkpoints[date] || {}) };
+    Object.entries(records || {}).forEach(([id, record]) => {
+      const previous = checkpoints[date][id];
+      if (!previous || record.updatedAt >= previous.updatedAt) checkpoints[date][id] = record;
+    });
+  });
+  const localNewer = (local.updatedAt || 0) >= (remote.updatedAt || 0);
+  const preferred = localNewer ? local : remote;
+  return {
+    ...preferred,
+    subjects: mergeById(remote.subjects || [], local.subjects || []),
+    tasks: mergeById(remote.tasks || [], local.tasks || []),
+    sessions: mergeById(remote.sessions || [], local.sessions || []).sort((a, b) => a.startedAt - b.startedAt),
+    checkpoints,
+    activeSession: (local.activeSessionUpdatedAt || 0) >= (remote.activeSessionUpdatedAt || 0) ? local.activeSession : remote.activeSession,
+    activeSessionUpdatedAt: Math.max(local.activeSessionUpdatedAt || 0, remote.activeSessionUpdatedAt || 0),
+    workspaceResetAt: Math.max(local.workspaceResetAt || 0, remote.workspaceResetAt || 0),
+    updatedAt: Math.max(local.updatedAt || 0, remote.updatedAt || 0),
+  };
+}
+
+/** Merge against the current server document inside a transaction. This prevents
+ * a web write and Android write arriving together from replacing each other's
+ * newer tasks, checkpoints or study sessions. */
+export async function saveCloudState(uid: string, data: AppData): Promise<AppData> {
+  if (!db) return data;
+  const stateRef = userStateRef(uid);
+  return runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(stateRef);
+    const remote = snapshot.exists() ? (snapshot.data().data as AppData) : null;
+    const merged = mergeCloudWorkspace(remote, data);
+    transaction.set(stateRef, { data: merged, updatedAt: serverTimestamp() }, { merge: true });
+    return merged;
+  });
 }
 
 export async function publishProfile(uid: string, displayName: string, handle: string) {
@@ -499,18 +546,20 @@ export async function publishProfile(uid: string, displayName: string, handle: s
   }, { merge: true });
 }
 
-export async function publishStudyStatus(uid: string, todayMinutes: number, currentSubject: string, isStudying: boolean, visibleTo: 'friends' | 'private') {
+export async function publishStudyStatus(uid: string, todayMinutes: number, currentSubject: string, isStudying: boolean, visibleTo: 'friends' | 'private', dailyMinutes: Record<string, number>) {
   if (!db) return;
   const { doc: docInner, setDoc: setDocInner } = await import('firebase/firestore');
   await setDocInner(docInner(db, 'dayroviaPublicStats', uid), {
     todayMinutes: visibleTo === 'friends' ? todayMinutes : 0,
+    dailyMinutes: visibleTo === 'friends' ? dailyMinutes : {},
+    statsShared: visibleTo === 'friends',
     currentSubject: visibleTo === 'friends' && isStudying ? currentSubject : '',
     isStudying: visibleTo === 'friends' && isStudying,
     updatedAt: Date.now(),
   }, { merge: true });
 }
 
-export function watchPresenceConnection(uid: string, payload: { isStudying: boolean; subject: string; startedAt: number | null; visibleTo: 'friends' | 'private' }): () => void {
+export function watchPresenceConnection(uid: string, payload: { isStudying: boolean; subject: string; startedAt: number | null; visibleTo: 'friends' | 'private'; shareWithGroups?: boolean }): () => void {
   if (!realtimeDb) return () => undefined;
   const statusRef = ref(realtimeDb, `dayroviaPresence/${uid}`);
   const connectedRef = ref(realtimeDb, '.info/connected');
@@ -519,12 +568,17 @@ export function watchPresenceConnection(uid: string, payload: { isStudying: bool
   return onValue(connectedRef, async (snap) => {
     if (snap.val() !== true) return;
     try {
-      await onDisconnect(statusRef).set({ state: 'offline', isStudying: false, subject: '', lastChanged: Date.now() });
-      await set(statusRef, {
+      const previous = (await get(statusRef)).val() as { isStudying?: boolean; lastStudiedAt?: number } | null;
+      const studyingNow = payload.visibleTo === 'friends' && payload.isStudying;
+      const lastStudiedAt = studyingNow && !previous?.isStudying ? Date.now() : Number(previous?.lastStudiedAt) || 0;
+      await onDisconnect(statusRef).update({ state: 'offline', isStudying: false, subject: '', lastChanged: Date.now() });
+      await update(statusRef, {
         state: payload.visibleTo === 'friends' ? 'online' : 'private',
-        isStudying: payload.visibleTo === 'friends' && payload.isStudying,
+        isStudying: studyingNow,
+        groupVisible: payload.visibleTo === 'friends' && Boolean(payload.shareWithGroups),
         subject: payload.visibleTo === 'friends' ? payload.subject : '',
         startedAt: payload.visibleTo === 'friends' ? payload.startedAt : null,
+        lastStudiedAt,
         lastChanged: Date.now(),
       });
     } catch (error) {
@@ -533,9 +587,41 @@ export function watchPresenceConnection(uid: string, payload: { isStudying: bool
   });
 }
 
-export function watchFriendsPresence(friendUids: string[], callback: (uid: string, value: { state?: string; isStudying?: boolean; subject?: string } | null) => void) {
-  if (!realtimeDb || friendUids.length === 0) return () => undefined;
-  const stops = friendUids.map((uid) => onValue(ref(realtimeDb!, `dayroviaPresence/${uid}`), (snap) => callback(uid, snap.val())));
+export function watchFriendsPresence(friendUids: string[], callback: (uid: string, value: {
+  state?: string; isStudying?: boolean; subject?: string; groupVisible?: boolean; lastStudiedAt?: number;
+  todayMinutes?: number; dailyMinutes?: Record<string, number>; statsShared?: boolean;
+} | null) => void) {
+  if (friendUids.length === 0) return () => undefined;
+  const latest = new Map<string, {
+    live: { state?: string; isStudying?: boolean; subject?: string; groupVisible?: boolean; lastStudiedAt?: number } | null;
+    stats: { todayMinutes?: number; dailyMinutes?: Record<string, number>; statsShared?: boolean };
+  }>();
+  const stops: Array<() => void> = [];
+  friendUids.forEach((uid) => {
+    latest.set(uid, { live: null, stats: {} });
+    if (realtimeDb) {
+      stops.push(onValue(ref(realtimeDb, `dayroviaPresence/${uid}`), (snap) => {
+        const entry = latest.get(uid);
+        if (!entry) return;
+        entry.live = snap.val();
+        callback(uid, { ...(entry.live || {}), ...entry.stats });
+      }));
+    }
+    if (db) {
+      stops.push(onSnapshot(doc(db, 'dayroviaPublicStats', uid), (snap) => {
+        const entry = latest.get(uid);
+        if (!entry) return;
+        const value = snap.exists() ? snap.data() : {};
+        const rawDaily = value.dailyMinutes;
+        entry.stats = {
+          todayMinutes: Number(value.todayMinutes) || 0,
+          dailyMinutes: rawDaily && typeof rawDaily === 'object' ? rawDaily as Record<string, number> : {},
+          statsShared: value.statsShared !== false,
+        };
+        callback(uid, { ...(entry.live || {}), ...entry.stats });
+      }));
+    }
+  });
   return () => stops.forEach((stop) => stop());
 }
 
@@ -592,11 +678,12 @@ export async function loadFriends(uid: string): Promise<FriendProfile[]> {
   const { collection, getDocs, doc: docInner, getDoc: getDocInner } = await import('firebase/firestore');
   const friends = await getDocs(collection(db, 'dayroviaUsers', uid, 'friends'));
   const profiles = await Promise.all(friends.docs.map(async (friend) => {
-    const [profile, stats] = await Promise.all([
+    const [profile, stats, live] = await Promise.all([
       getDocInner(docInner(db, 'dayroviaProfiles', friend.id)),
       getDocInner(docInner(db, 'dayroviaPublicStats', friend.id)),
+      realtimeDb ? get(ref(realtimeDb, `dayroviaPresence/${friend.id}`)).then((snap) => snap.val()).catch(() => null) : Promise.resolve(null),
     ]);
-    return profile.exists() ? ({ ...profile.data(), ...(stats.exists() ? stats.data() : {}) } as FriendProfile) : null;
+    return profile.exists() ? ({ ...profile.data(), ...(stats.exists() ? stats.data() : {}), dailyMinutes: stats.exists() && stats.data().dailyMinutes && typeof stats.data().dailyMinutes === 'object' ? stats.data().dailyMinutes : {}, isStudying: live?.state === 'online' && live?.isStudying === true, lastStudiedAt: Number(live?.lastStudiedAt) || 0 } as FriendProfile) : null;
   }));
   return profiles.filter((friend): friend is FriendProfile => Boolean(friend));
 }
@@ -630,6 +717,19 @@ export async function acceptFriendRequest(fromUid: string, toUid: string) {
   if (realtimeDb) await set(ref(realtimeDb, `dayroviaPresenceAccess/${toUid}/${fromUid}`), true);
 }
 
+export async function removeFriend(uid: string, friendUid: string) {
+  if (!db) throw new Error('Firestore is not configured.');
+  const { deleteDoc: deleteDocInner, doc: docInner } = await import('firebase/firestore');
+  await Promise.all([
+    deleteDocInner(docInner(db, 'dayroviaUsers', uid, 'friends', friendUid)),
+    deleteDocInner(docInner(db, 'dayroviaUsers', friendUid, 'friends', uid)),
+  ]);
+  if (realtimeDb) await Promise.all([
+    remove(ref(realtimeDb, `dayroviaPresenceAccess/${uid}/${friendUid}`)),
+    remove(ref(realtimeDb, `dayroviaPresenceAccess/${friendUid}/${uid}`)),
+  ]);
+}
+
 export async function ensurePresenceFriendAccess(uid: string, friendUids: string[]) {
   if (!realtimeDb || friendUids.length === 0) return;
   await Promise.all(friendUids.map((friendUid) => set(ref(realtimeDb!, `dayroviaPresenceAccess/${uid}/${friendUid}`), true)));
@@ -649,28 +749,82 @@ export async function loadIncomingFriendRequests(uid: string) {
   return requests;
 }
 
-export async function publishGroupStats(uid: string, groupIds: string[], stats: { todayMinutes: number; weekMinutes: number; monthMinutes: number }) {
+export async function loadSentFriendRequests(uid: string) {
+  if (!db) return [] as Array<{ toUid: string; toName: string; createdAt: number }>;
+  const snap = await getDocs(query(collection(db, 'dayroviaFriendRequests'), where('fromUid', '==', uid), where('status', '==', 'pending')));
+  return Promise.all(snap.docs.map(async (item) => {
+    const toUid = String(item.data().toUid || '');
+    const profile = await getDoc(doc(db, 'dayroviaProfiles', toUid));
+    return { toUid, toName: profile.exists() ? String(profile.data().displayName || 'DAYROVIA member') : 'DAYROVIA member', createdAt: Number(item.data().createdAt) || Date.now() };
+  }));
+}
+
+export function watchFriendRequests(uid: string, onIncoming: (items: Array<{ fromUid: string; fromName: string; createdAt: number }>) => void, onOutgoing: (items: Array<{ toUid: string; toName: string; createdAt: number }>) => void) {
+  if (!db) return () => undefined;
+  const incomingQuery = query(collection(db, 'dayroviaFriendRequests'), where('toUid', '==', uid), where('status', '==', 'pending'));
+  const outgoingQuery = query(collection(db, 'dayroviaFriendRequests'), where('fromUid', '==', uid), where('status', '==', 'pending'));
+  let stopped = false;
+  const stopIncoming = onSnapshot(incomingQuery, async (snapshot) => {
+    const items = await Promise.all(snapshot.docs.map(async (item) => {
+      const fromUid = String(item.data().fromUid || '');
+      const profile = await getDoc(doc(db!, 'dayroviaProfiles', fromUid));
+      return { fromUid, fromName: profile.exists() ? String(profile.data().displayName || 'DAYROVIA member') : 'DAYROVIA member', createdAt: Number(item.data().createdAt) || Date.now() };
+    }));
+    if (!stopped) onIncoming(items);
+  });
+  const stopOutgoing = onSnapshot(outgoingQuery, async (snapshot) => {
+    const items = await Promise.all(snapshot.docs.map(async (item) => {
+      const toUid = String(item.data().toUid || '');
+      const profile = await getDoc(doc(db!, 'dayroviaProfiles', toUid));
+      return { toUid, toName: profile.exists() ? String(profile.data().displayName || 'DAYROVIA member') : 'DAYROVIA member', createdAt: Number(item.data().createdAt) || Date.now() };
+    }));
+    if (!stopped) onOutgoing(items);
+  });
+  return () => { stopped = true; stopIncoming(); stopOutgoing(); };
+}
+
+export async function publishGroupStats(uid: string, groupIds: string[], stats: { todayMinutes: number; weekMinutes: number; monthMinutes: number; dailyMinutes: Record<string, number> }) {
   if (!db || groupIds.length === 0) return;
   const { doc: docInner, setDoc: setDocInner } = await import('firebase/firestore');
   await Promise.all(groupIds.map((groupId) => setDocInner(docInner(db, 'dayroviaGroups', groupId, 'stats', uid), {
-    uid, ...stats, updatedAt: Date.now(),
+    uid, ...stats, statsShared: true, updatedAt: Date.now(),
   }, { merge: true })));
 }
 
-export async function loadGroupLeaderboard(groupId: string) {
-  if (!db) return [] as Array<FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number }>;
-  const { collection, getDocs, doc: docInner, getDoc: getDocInner } = await import('firebase/firestore');
-  const statsSnap = await getDocs(collection(db, 'dayroviaGroups', groupId, 'stats'));
-  const members = await Promise.all(statsSnap.docs.map(async (item) => {
-    const uid = item.id;
-    const profile = await getDocInner(docInner(db, 'dayroviaProfiles', uid));
-    if (!profile.exists()) return null;
+export async function loadGroupLeaderboard(groupId: string, memberUids: string[] = []) {
+  if (!db) return [] as Array<FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number; dailyMinutes: Record<string, number>; statsShared: boolean }>;
+  const { doc: docInner, getDoc: getDocInner } = await import('firebase/firestore');
+  const ids = [...new Set(memberUids)];
+  const members = await Promise.all(ids.map(async (uid) => {
+    const [profile, stats, presence] = await Promise.all([
+      getDocInner(docInner(db, 'dayroviaProfiles', uid)),
+      getDocInner(docInner(db, 'dayroviaGroups', groupId, 'stats', uid)),
+      realtimeDb ? get(ref(realtimeDb, `dayroviaPresence/${uid}`)).then((snap) => snap.val()).catch(() => null) : Promise.resolve(null),
+    ]);
+    const profileData = profile.exists() ? profile.data() : {};
+    const live = presence && typeof presence === 'object' ? presence as { state?: string; isStudying?: boolean; groupVisible?: boolean; subject?: string; lastStudiedAt?: number } : null;
+    const hasStats = stats.exists() && stats.data().statsShared !== false;
+    const statsData = stats.data() || {};
+    const dailyMinutes = hasStats && statsData.dailyMinutes && typeof statsData.dailyMinutes === 'object' ? statsData.dailyMinutes as Record<string, number> : {};
     return {
-      ...(profile.data() as FriendProfile),
-      ...(item.data() as { todayMinutes: number; weekMinutes: number; monthMinutes: number }),
+      ...(profileData as Partial<FriendProfile>), uid,
+      displayName: String(profileData.displayName || 'DAYROVIA member'),
+      handle: String(profileData.handle || uid.slice(0, 8)),
+      todayMinutes: hasStats ? Number(statsData.todayMinutes) || 0 : 0,
+      weekMinutes: hasStats ? Number(statsData.weekMinutes) || 0 : 0,
+      monthMinutes: hasStats ? Number(statsData.monthMinutes) || 0 : 0,
+      dailyMinutes,
+      statsShared: hasStats,
+      isStudying: Boolean(live?.state === 'online' && live?.groupVisible && live?.isStudying),
+      currentSubject: live?.state === 'online' && live?.groupVisible ? String(live?.subject || '') : '',
+      lastStudiedAt: live?.state === 'online' && live?.groupVisible ? Number(live?.lastStudiedAt) || 0 : 0,
+      activityPrivate: live?.state === 'private' || (live?.state === 'online' && !live?.groupVisible),
     };
   }));
-  return members.filter((member): member is FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number } => Boolean(member));
+  // Every entry above is constructed for a known member UID; don't use a
+  // type predicate here because optional FriendProfile activity fields are
+  // made concrete by the returned object shape.
+  return members;
 }
 
 

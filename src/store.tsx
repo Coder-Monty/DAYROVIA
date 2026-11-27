@@ -6,7 +6,7 @@ import {
   upgradeGuestWithEmail, loginWithEmail, loginWithGoogle, logout, resetPassword,
   readRedirectResult, deleteRegisteredAccount, isAccountDeletionPending, publishProfile, publishStudyStatus,
   createGroup as firebaseCreateGroup, loadPublicGroups, loadMyGroups, joinGroup as firebaseJoinGroup,
-  loadFriends, loadIncomingFriendRequests, searchProfileByHandle, sendFriendRequest, acceptFriendRequest, watchFriendsPresence, watchPresenceConnection, ensurePresenceFriendAccess,
+  loadFriends, loadIncomingFriendRequests, loadSentFriendRequests, watchFriendRequests, searchProfileByHandle, sendFriendRequest, acceptFriendRequest, removeFriend as removeFriendCloud, watchFriendsPresence, watchPresenceConnection, ensurePresenceFriendAccess,
   publishGroupStats, removeGroupStats, loadGroupLeaderboard,
 } from './firebase';
 import type { User } from 'firebase/auth';
@@ -65,11 +65,12 @@ function normalizeData(raw: unknown): AppData {
   };
 }
 
-function mergeById<T extends { id: string; updatedAt?: number }>(a: T[], b: T[]) {
+function mergeById<T extends { id: string; updatedAt?: number; createdAt?: number; archivedAt?: number | null }>(a: T[], b: T[]) {
   const map = new Map<string, T>();
+  const version = (item: T) => Number(item.updatedAt ?? item.archivedAt ?? item.createdAt) || 0;
   [...a, ...b].forEach((item) => {
     const prev = map.get(item.id);
-    if (!prev || (Number(item.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) map.set(item.id, item);
+    if (!prev || version(item) >= version(prev)) map.set(item.id, item);
   });
   return [...map.values()];
 }
@@ -173,13 +174,17 @@ interface StoreContextValue {
   publicGroups: StudyGroup[];
   friends: FriendProfile[];
   incomingRequests: Array<{ fromUid: string; fromName: string; createdAt: number }>;
+  outgoingRequests: Array<{ toUid: string; toName: string; createdAt: number }>;
   refreshCommunity: () => Promise<void>;
   createGroup: (name: string, description: string, visibility: 'public' | 'private', dailyGoalMinutes: number) => Promise<void>;
   joinGroup: (code: string) => Promise<void>;
   findFriend: (handle: string) => Promise<FriendProfile[]>;
   requestFriend: (uid: string) => Promise<void>;
   acceptRequest: (uid: string) => Promise<void>;
-  loadGroupBoard: (groupId: string) => Promise<Array<FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number }>>;
+  removeFriend: (uid: string) => Promise<void>;
+  loadGroupBoard: (groupId: string, memberUids: string[]) => Promise<Array<FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number; dailyMinutes: Record<string, number>; statsShared: boolean }>>;
+  pendingGoogleName: string | null;
+  completeGoogleNameChoice: (name: string) => void;
 }
 const StoreContext = createContext<StoreContextValue | null>(null);
 
@@ -198,6 +203,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [publicGroups, setPublicGroups] = useState<StudyGroup[]>([]);
   const [friends, setFriends] = useState<FriendProfile[]>([]);
   const [incomingRequests, setIncomingRequests] = useState<Array<{ fromUid: string; fromName: string; createdAt: number }>>([]);
+  const [outgoingRequests, setOutgoingRequests] = useState<Array<{ toUid: string; toName: string; createdAt: number }>>([]);
+  const [pendingGoogleName, setPendingGoogleName] = useState<string | null>(null);
   const cloudUnsubscribe = useRef<(() => void) | null>(null);
   const authGenerationRef = useRef(0);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -225,7 +232,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   // Serialize Firestore writes so an older autosave cannot land after a reset.
   const enqueueCloudWrite = useCallback((uid: string, snapshot: AppData) => {
-    const next = cloudWriteChainRef.current.catch(() => undefined).then(() => saveCloudState(uid, snapshot));
+    const next = cloudWriteChainRef.current.catch(() => undefined).then(async () => {
+      await saveCloudState(uid, snapshot);
+    });
     cloudWriteChainRef.current = next;
     return next;
   }, []);
@@ -248,6 +257,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setGroups([]);
       setFriends([]);
       setIncomingRequests([]);
+      setOutgoingRequests([]);
       setPublicGroups([]);
       setSyncState('error');
     };
@@ -612,12 +622,25 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     if (!isRegistered || !user || !cloudReady || isAccountDeletionPending(user.uid)) return;
     const subject = data.subjects.find((item) => item.id === data.activeSession?.subjectId)?.name || '';
     const startedAt = data.activeSession?.startedAt || null;
-    const stopPresence = watchPresenceConnection(user.uid, { isStudying: Boolean(data.activeSession?.resumedAt), subject, startedAt, visibleTo: data.visibility });
-    const todayMinutes = data.sessions.filter((session) => todayKey(new Date(session.startedAt)) === todayKey() && session.phase === 'focus' && session.status === 'completed').reduce((total, session) => total + session.durationMs, 0) / 60000;
+    const stopPresence = watchPresenceConnection(user.uid, { isStudying: Boolean(data.activeSession?.phase === 'focus' && data.activeSession?.resumedAt), subject, startedAt, visibleTo: data.visibility, shareWithGroups: data.shareStatsWithGroups });
+    const publishCurrentStatus = () => {
+      const today = todayKey();
+      const todayMinutes = data.sessions.filter((session) => todayKey(new Date(session.startedAt)) === today && session.phase === 'focus' && session.status === 'completed').reduce((total, session) => total + session.durationMs, 0) / 60000
+        + (data.activeSession?.phase === 'focus' && todayKey(new Date(data.activeSession.startedAt)) === today ? activeDuration(data.activeSession) / 60000 : 0);
+      const dailyMinutes: Record<string, number> = {};
+      for (let offset = 6; offset >= 0; offset -= 1) {
+        const date = addDays(today, -offset);
+        const completed = data.sessions.filter((session) => todayKey(new Date(session.startedAt)) === date && session.phase === 'focus' && session.status === 'completed').reduce((total, session) => total + session.durationMs, 0);
+        const activeForDay = data.activeSession?.phase === 'focus' && todayKey(new Date(data.activeSession.startedAt)) === date ? activeDuration(data.activeSession) : 0;
+        dailyMinutes[date] = Math.round((completed + activeForDay) / 60000);
+      }
+      publishStudyStatus(user.uid, Math.round(todayMinutes), subject, Boolean(data.activeSession?.phase === 'focus' && data.activeSession?.resumedAt), data.visibility, dailyMinutes).catch(() => undefined);
+    };
     publishProfile(user.uid, data.displayName || user.displayName || 'DAYROVIA member', user.uid.slice(0, 8).toLowerCase()).catch(() => undefined);
-    publishStudyStatus(user.uid, Math.round(todayMinutes), subject, Boolean(data.activeSession?.resumedAt), data.visibility).catch(() => undefined);
-    return stopPresence;
-  }, [data.activeSession, data.sessions, data.displayName, data.visibility, isRegistered, cloudReady, user?.uid]);
+    publishCurrentStatus();
+    const statusInterval = data.activeSession?.phase === 'focus' && data.activeSession?.resumedAt ? window.setInterval(publishCurrentStatus, 60_000) : null;
+    return () => { stopPresence(); if (statusInterval !== null) window.clearInterval(statusInterval); };
+  }, [data.activeSession, data.sessions, data.displayName, data.visibility, data.shareStatsWithGroups, isRegistered, cloudReady, user?.uid]);
 
   const signInEmail = useCallback(async (email: string, password: string) => {
     try { await loginWithEmail(email, password); setAuthError(''); }
@@ -732,6 +755,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setGroups([]);
       setFriends([]);
       setIncomingRequests([]);
+      setOutgoingRequests([]);
       setPublicGroups([]);
       setData(defaultData());
       latestDataRef.current = defaultData();
@@ -746,7 +770,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       cloudReadyRef.current = !deletionPending;
       setCloudReady(!deletionPending);
       pendingCloudRef.current = false;
-      if (deletionPending) { setGroups([]); setFriends([]); setIncomingRequests([]); setPublicGroups([]); }
+      if (deletionPending) { setGroups([]); setFriends([]); setIncomingRequests([]); setOutgoingRequests([]); setPublicGroups([]); }
       setSyncState('error');
       throw error;
     }
@@ -757,11 +781,16 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     const nextPublic = await loadPublicGroups();
     setPublicGroups(nextPublic);
     if (!isRegistered || !user) return;
-    const [nextGroups, nextFriends, requests] = await Promise.all([loadMyGroups(user.uid), loadFriends(user.uid), loadIncomingFriendRequests(user.uid)]);
-    setGroups(nextGroups); setFriends(nextFriends); setIncomingRequests(requests);
-    await ensurePresenceFriendAccess(user.uid, nextFriends.map((friend) => friend.uid)).catch((error) => console.warn('Presence permissions:', error));
-  }, [isRegistered, cloudReady, user?.uid]);
+    const [nextGroups, nextFriends, requests, sentRequests] = await Promise.all([loadMyGroups(user.uid), loadFriends(user.uid), loadIncomingFriendRequests(user.uid), loadSentFriendRequests(user.uid)]);
+    setGroups(nextGroups); setFriends(nextFriends); setIncomingRequests(requests); setOutgoingRequests(sentRequests);
+    const groupMemberUids = data.shareStatsWithGroups && data.visibility === 'friends' ? nextGroups.flatMap((group) => group.memberUids || []).filter((uid) => uid !== user.uid) : [];
+    await ensurePresenceFriendAccess(user.uid, [...new Set([...nextFriends.map((friend) => friend.uid), ...groupMemberUids])]).catch((error) => console.warn('Presence permissions:', error));
+  }, [isRegistered, cloudReady, user?.uid, data.shareStatsWithGroups, data.visibility]);
   useEffect(() => { refreshCommunity().catch((error) => console.warn('Community unavailable:', error)); }, [refreshCommunity]);
+  useEffect(() => {
+    if (!isRegistered || !user || !cloudReady || isAccountDeletionPending(user.uid)) return;
+    return watchFriendRequests(user.uid, setIncomingRequests, setOutgoingRequests);
+  }, [isRegistered, user?.uid, cloudReady]);
   const friendIds = friends.map((friend) => friend.uid).sort().join(',');
   useEffect(() => {
     if (!isRegistered || !user || !cloudReady || isAccountDeletionPending(user.uid) || groups.length === 0) return;
@@ -776,27 +805,42 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       const completed = data.sessions.filter((session) => session.status === 'completed' && session.phase === 'focus');
       const active = data.activeSession?.phase === 'focus' ? data.activeSession : null;
       const activeMs = active ? elapsedMs(active) : 0;
+      const dailyMinutes: Record<string, number> = {};
+      for (let offset = 6; offset >= 0; offset -= 1) {
+        const dateKey = addDays(today, -offset);
+        const dayStart = dateFromKey(dateKey).getTime();
+        const nextDayStart = dateFromKey(addDays(dateKey, 1)).getTime();
+        const completedForDay = completed.filter((session) => session.startedAt >= dayStart && session.startedAt < nextDayStart).reduce((sum, session) => sum + session.durationMs, 0);
+        const activeForDay = active && active.startedAt >= dayStart && active.startedAt < nextDayStart ? activeMs : 0;
+        dailyMinutes[dateKey] = Math.round((completedForDay + activeForDay) / 60_000);
+      }
       const stats = {
         todayMinutes: Math.round((completed.filter((session) => session.startedAt >= todayStart).reduce((sum, session) => sum + session.durationMs, 0) + (active && active.startedAt >= todayStart ? activeMs : 0)) / 60_000),
         weekMinutes: Math.round((completed.filter((session) => session.startedAt >= weekStart).reduce((sum, session) => sum + session.durationMs, 0) + (active && active.startedAt >= weekStart ? activeMs : 0)) / 60_000),
         monthMinutes: Math.round((completed.filter((session) => session.startedAt >= monthStart).reduce((sum, session) => sum + session.durationMs, 0) + (active && active.startedAt >= monthStart ? activeMs : 0)) / 60_000),
+        dailyMinutes,
       };
       const groupIds = groups.map((group) => group.id);
-      const task = data.shareStatsWithGroups ? publishGroupStats(user.uid, groupIds, stats) : removeGroupStats(user.uid, groupIds);
+      const task = data.visibility === 'friends' && data.shareStatsWithGroups ? publishGroupStats(user.uid, groupIds, stats) : removeGroupStats(user.uid, groupIds);
       task.catch((error) => console.warn('Group stats update:', error));
     };
     publishCurrentStats();
     const ticking = data.activeSession?.phase === 'focus' && Boolean(data.activeSession.resumedAt);
     const interval = ticking ? window.setInterval(publishCurrentStats, 60_000) : null;
     return () => { if (interval !== null) window.clearInterval(interval); };
-  }, [isRegistered, cloudReady, user?.uid, groups.map((group) => group.id).join(','), data.sessions, data.activeSession, data.shareStatsWithGroups]);
+  }, [isRegistered, cloudReady, user?.uid, groups.map((group) => group.id).join(','), data.sessions, data.activeSession, data.shareStatsWithGroups, data.visibility]);
   useEffect(() => {
     if (!isRegistered || !user || !cloudReady || isAccountDeletionPending(user.uid) || !friendIds) return;
     return watchFriendsPresence(friendIds.split(','), (uid, presence) => {
       setFriends((current) => current.map((friend) => friend.uid === uid ? {
-        ...friend, isStudying: Boolean(presence?.state === 'online' && presence?.isStudying),
+        ...friend,
+        isStudying: Boolean(presence?.state === 'online' && presence?.isStudying),
         activityPrivate: presence?.state === 'private',
         currentSubject: presence?.state === 'online' ? presence?.subject || '' : '',
+        todayMinutes: presence?.todayMinutes ?? friend.todayMinutes,
+        dailyMinutes: presence?.dailyMinutes ?? friend.dailyMinutes,
+        statsShared: presence?.statsShared ?? friend.statsShared,
+        lastStudiedAt: presence?.lastStudiedAt ?? friend.lastStudiedAt,
       } : friend));
     });
   }, [isRegistered, cloudReady, user?.uid, friendIds]);
@@ -813,7 +857,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     toast(`Joined ${group.name}`);
   }, [isRegistered, user?.uid, toast]);
   const findFriend = useCallback((handle: string) => searchProfileByHandle(handle), []);
-  const loadGroupBoard = useCallback((groupId: string) => loadGroupLeaderboard(groupId), []);
+  const loadGroupBoard = useCallback((groupId: string, memberUids: string[]) => loadGroupLeaderboard(groupId, memberUids), []);
   const requestFriend = useCallback(async (uid: string) => {
     if (!isRegistered || !user) throw new Error('Create a free account to add friends.');
     await sendFriendRequest(user.uid, uid); toast('Friend request sent.');
@@ -822,6 +866,31 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     if (!isRegistered || !user) throw new Error('Sign in first.');
     await acceptFriendRequest(uid, user.uid); await refreshCommunity(); toast('Friend added.');
   }, [isRegistered, user?.uid, refreshCommunity, toast]);
+  const removeFriend = useCallback(async (friendUid: string) => {
+    if (!isRegistered || !user) throw new Error('Sign in first.');
+    await removeFriendCloud(user.uid, friendUid);
+    setFriends((current) => current.filter((friend) => friend.uid !== friendUid));
+    toast('Friend removed.');
+  }, [isRegistered, user?.uid, toast]);
+
+  // Ask once on a first Google sign-in whether to use the Google profile name.
+  // The chosen value is still editable later from Settings → Your profile.
+  useEffect(() => {
+    if (!user || user.isAnonymous || !authReady || !cloudReady || !user.providerData.some((provider) => provider.providerId === 'google.com')) return;
+    if (data.displayName.trim()) return;
+    const suggested = (user.displayName || '').trim();
+    if (!suggested) return;
+    const key = `dayrovia:google-name-choice:${user.uid}`;
+    if (localStorage.getItem(key) === 'done') return;
+    setPendingGoogleName(suggested);
+  }, [user?.uid, user?.displayName, user?.isAnonymous, authReady, cloudReady, data.displayName]);
+  const completeGoogleNameChoice = useCallback((name: string) => {
+    const chosen = name.trim().slice(0, 40);
+    if (!chosen) return;
+    update((current) => ({ ...current, displayName: chosen }));
+    if (user && !user.isAnonymous) localStorage.setItem(`dayrovia:google-name-choice:${user.uid}`, 'done');
+    setPendingGoogleName(null);
+  }, [update, user?.uid]);
 
   useEffect(() => {
     const media = window.matchMedia?.('(prefers-color-scheme: dark)');
@@ -836,8 +905,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     data, update, user, authReady, firebaseReady: firebaseEnabled, isRegistered, syncState,
     themeResolved, selectedDate, setSelectedDate, toast, toastMessage, authError,
     clearAuthError: () => setAuthError(''), signInEmail, signUpEmail, signInGoogle, sendReset, signOutUser, resetWorkspace, deleteAccount, retrySync,
-    groups, publicGroups, friends, incomingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, loadGroupBoard,
-  }), [data, update, user, authReady, isRegistered, syncState, themeResolved, selectedDate, toast, toastMessage, authError, signInEmail, signUpEmail, signInGoogle, sendReset, signOutUser, resetWorkspace, deleteAccount, retrySync, groups, publicGroups, friends, incomingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, loadGroupBoard]);
+    groups, publicGroups, friends, incomingRequests, outgoingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, removeFriend, loadGroupBoard, pendingGoogleName, completeGoogleNameChoice,
+  }), [data, update, user, authReady, isRegistered, syncState, themeResolved, selectedDate, toast, toastMessage, authError, signInEmail, signUpEmail, signInGoogle, sendReset, signOutUser, resetWorkspace, deleteAccount, retrySync, groups, publicGroups, friends, incomingRequests, outgoingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, removeFriend, loadGroupBoard, pendingGoogleName, completeGoogleNameChoice]);
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }
 
