@@ -2,6 +2,8 @@
 
 **Your day. Your focus. Your journey.**
 
+https://dayrovia-2026.firebaseapp.com/
+
 A unified study and productivity platform with personal planning, stopwatch/Pomodoro study tracking, friends, public and private groups, and progress analytics.
 
 > DAYROVIA website and its native Android app share the existing dedicated Firebase project `dayrovia-2026`. Keep both platforms pointed at this same project to retain account and data synchronization.
