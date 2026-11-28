@@ -178,3 +178,6 @@ The Settings page includes a permanent account deletion flow designed for the Fi
 
 ## v1.4.1 friend activity update
 See `FRIEND_ACTIVITY_UPDATE.md` for friend removal and last-studied behavior.
+## Cross-platform direction
+
+See [CROSS_PLATFORM_PLAN.md](CROSS_PLATFORM_PLAN.md) for the shared Android, iOS, website and Firebase architecture.

@@ -306,7 +306,7 @@ function EmptyInline({ icon: Icon, title, action, onClick }: { icon: React.Eleme
 }
 
 function StudyPage({ now }: { now: number }) {
-  const { data, update, toast } = useAppStore();
+  const { data, update, toast, saveNow, isRegistered } = useAppStore();
   const [mode, setMode] = useState<TimerMode>(data.activeSession?.mode || 'stopwatch');
   const [subjectId, setSubjectId] = useState(data.activeSession?.subjectId || '');
   const [newSubject, setNewSubject] = useState('');
@@ -340,12 +340,17 @@ function StudyPage({ now }: { now: number }) {
     if (!active) return;
     update((current) => current.activeSession?.id === active.id ? ({ ...current, activeSession: { ...active, resumedAt: Date.now(), updatedAt: Date.now() } }) : current);
   }
-  function finishSession() {
+  async function finishSession() {
     if (!active) return;
-    const result = completeActiveSession(data, Date.now());
-    const elapsed = activeDuration(active, Date.now());
-    update(() => result);
-    toast(active.phase === 'break' ? 'Break finished. Back to focus when ready.' : elapsed >= 60_000 ? 'Session saved to your history.' : 'Short session cleared. Sessions over one minute are saved.');
+    const finishedAt = Date.now();
+    const result = completeActiveSession(data, finishedAt);
+    const elapsed = activeDuration(active, finishedAt);
+    try {
+      await saveNow({ ...result, updatedAt: finishedAt, activeSessionUpdatedAt: finishedAt });
+      toast(!isRegistered ? (active.phase === 'break' ? 'Break finished on this device.' : 'Session saved on this device. Sign in to sync across devices.') : active.phase === 'break' ? 'Break finished and synced.' : elapsed >= 60_000 ? 'Session saved and synced to your other devices.' : 'Short session cleared and synced. Sessions over one minute are kept in history.');
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Session saved locally; cloud sync failed. Retry cloud sync in Settings.');
+    }
   }
   function saveSubject() {
     const name = newSubject.trim();
@@ -588,6 +593,8 @@ function GroupCard({ group, mine, onJoin, onOpen }: { group: StudyGroup; mine?: 
 function GroupDetailModal({ group, onClose }: { group: StudyGroup; onClose: () => void }) {
   const store = useAppStore();
   const [period, setPeriod] = useState<'todayMinutes' | 'weekMinutes' | 'monthMinutes'>('todayMinutes');
+  const [memberFilter, setMemberFilter] = useState<'all' | 'studying' | 'sharing' | 'private'>('all');
+  const [historyDays, setHistoryDays] = useState<7 | 30>(7);
   const [members, setMembers] = useState<Array<FriendProfile & { todayMinutes: number; weekMinutes: number; monthMinutes: number; dailyMinutes: Record<string, number>; statsShared: boolean }>>([]);
   const [expandedUid, setExpandedUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -618,24 +625,34 @@ function GroupDetailModal({ group, onClose }: { group: StudyGroup; onClose: () =
   const dailyGoalMinutes = group.dailyGoalMinutes || 600;
   const groupGoalPercent = Math.min(100, Math.round(todayGroupMinutes / dailyGoalMinutes * 100));
   const periodLabel = period === 'todayMinutes' ? 'today' : period === 'weekMinutes' ? 'this week' : 'this month';
+  const filteredMembers = members.filter((member) => {
+    if (memberFilter === 'studying') return !member.activityPrivate && member.isStudying;
+    if (memberFilter === 'sharing') return member.statsShared;
+    if (memberFilter === 'private') return !member.statsShared;
+    return true;
+  });
   async function copyInvite() {
     try { await navigator.clipboard.writeText(group.inviteCode); store.toast('Invite code copied.'); }
     catch { store.toast(`Invite code: ${group.inviteCode}`); }
   }
-  const recentDates = Array.from({ length: 7 }, (_, index) => addDays(todayKey(), index - 6));
+  const recentDates = Array.from({ length: historyDays }, (_, index) => addDays(todayKey(), index - (historyDays - 1)));
   return <Modal title={group.name} subtitle={group.description || 'Your shared study space'} onClose={onClose}>
     <div className="group-detail-summary"><div><span className="field-label">MEMBERS</span><strong>{group.memberUids?.length || 1}</strong></div><div><span className="field-label">SHARED STUDY TIME</span><strong>{formatDuration(total * 60_000)}</strong><small>{periodLabel}</small></div><div><span className="field-label">VISIBILITY</span><strong className="visibility-badge">{group.visibility.toUpperCase()}</strong></div></div>
     <div className="group-invite-strip"><div><span>INVITATION CODE</span><strong>{group.inviteCode}</strong></div><button className="button button-secondary button-sm" onClick={copyInvite}>Copy code</button></div>
     <div className="group-goal-progress"><div><span>SHARED DAILY GOAL</span><strong>{formatDuration(todayGroupMinutes * 60_000)} / {formatDuration(dailyGoalMinutes * 60_000)}</strong></div><div className="progress-track"><i style={{ width: `${groupGoalPercent}%` }}/></div><small>{groupGoalPercent}% of the group's daily target · excluding members who keep stats private</small></div>
     <div className="leaderboard-tabs"><button className={period === 'todayMinutes' ? 'active' : ''} onClick={() => setPeriod('todayMinutes')}>Today</button><button className={period === 'weekMinutes' ? 'active' : ''} onClick={() => setPeriod('weekMinutes')}>This week</button><button className={period === 'monthMinutes' ? 'active' : ''} onClick={() => setPeriod('monthMinutes')}>This month</button></div>
-    <div className="group-member-list-heading"><strong>All group members</strong><span>{members.length} people</span></div>
-    {loading ? <div className="community-loading"><RefreshCw size={17}/> Loading group members…</div> : error ? <div className="inline-error">{error}</div> : members.length ? <div className="leaderboard-list">{[...members].sort((a,b) => (b.statsShared ? b[period] : -1) - (a.statsShared ? a[period] : -1)).map((member,index) => <div className="leaderboard-member-wrap" key={member.uid}>
+    <div className="group-member-filters">
+      <label>Member filter <select value={memberFilter} onChange={(event) => setMemberFilter(event.target.value as typeof memberFilter)}><option value="all">All members</option><option value="studying">Studying now</option><option value="sharing">Sharing stats</option><option value="private">Private stats</option></select></label>
+      <div className="leaderboard-tabs chart-range-tabs"><button className={historyDays === 7 ? 'active' : ''} onClick={() => setHistoryDays(7)}>7 days</button><button className={historyDays === 30 ? 'active' : ''} onClick={() => setHistoryDays(30)}>30 days</button></div>
+    </div>
+    <div className="group-member-list-heading"><strong>Group members</strong><span>{filteredMembers.length} of {members.length} people</span></div>
+    {loading ? <div className="community-loading"><RefreshCw size={17}/> Loading group members…</div> : error ? <div className="inline-error">{error}</div> : filteredMembers.length ? <div className="leaderboard-list">{[...filteredMembers].sort((a,b) => (b.statsShared ? b[period] : -1) - (a.statsShared ? a[period] : -1)).map((member,index) => <div className="leaderboard-member-wrap" key={member.uid}>
       <button className="leaderboard-row leaderboard-row-button" onClick={() => setExpandedUid((current) => current === member.uid ? null : member.uid)} aria-expanded={expandedUid === member.uid}>
         <span className="leaderboard-rank">{member.statsShared ? index+1 : '–'}</span><Avatar name={member.displayName || member.handle}/><div className="friend-row-info"><strong>{member.displayName || 'DAYROVIA member'}{member.uid === store.user?.uid ? ' · You' : ''}</strong><span>@{member.handle}{member.activityPrivate ? ' · Live activity hidden' : member.isStudying ? ` · Studying now${member.currentSubject ? ` · ${member.currentSubject}` : ''}` : member.lastStudiedAt ? ` · Last studied ${new Date(member.lastStudiedAt).toLocaleString()}` : ''}</span></div><div className="group-member-trailing">{member.statsShared ? <strong className="leaderboard-time">{formatDuration((member[period] || 0) * 60_000)}</strong> : <span className="private-stats-label">Not sharing stats</span>}<ChevronDown size={15}/></div>
       </button>
-      {expandedUid === member.uid && <div className="member-daily-report">{member.statsShared ? <><div className="member-daily-heading"><strong>Daily study · last 7 days</strong><span>{Math.round(member.todayMinutes)} min today</span></div><div className="member-daily-bars">{recentDates.map((date) => { const minutes = Number(member.dailyMinutes?.[date] || 0); const maxMinutes = Math.max(1, ...recentDates.map((key) => Number(member.dailyMinutes?.[key] || 0))); return <div className="member-daily-day" key={date}><strong>{minutes ? formatDuration(minutes * 60_000) : '—'}</strong><div><i style={{ height: `${minutes / maxMinutes * 100}%` }}/></div><span>{dateFromKey(date).toLocaleDateString(undefined, { weekday: 'short' })}</span></div>; })}</div></> : <p className="helper-note"><ShieldCheck size={14}/> This member hasn't enabled group study-stat sharing. Their study totals and daily report stay private.</p>}
+      {expandedUid === member.uid && <div className="member-daily-report">{member.statsShared ? <><div className="member-daily-heading"><strong>Daily study · last {historyDays} days</strong><span>{Math.round(member.todayMinutes)} min today</span></div><div className={cx('member-daily-bars', historyDays === 30 && 'member-daily-bars-month')}>{recentDates.map((date) => { const minutes = Number(member.dailyMinutes?.[date] || 0); const maxMinutes = Math.max(1, ...recentDates.map((key) => Number(member.dailyMinutes?.[key] || 0))); return <div className="member-daily-day" key={date}><strong>{minutes ? formatDuration(minutes * 60_000) : '—'}</strong><div><i style={{ height: `${minutes / maxMinutes * 100}%` }}/></div><span>{dateFromKey(date).toLocaleDateString(undefined, historyDays === 30 ? { day: 'numeric' } : { weekday: 'short' })}</span></div>; })}</div></> : <p className="helper-note"><ShieldCheck size={14}/> This member hasn't enabled group study-stat sharing. Their study totals and daily report stay private.</p>}
         <div className="member-live-line"><span className={cx('presence-indicator', member.isStudying && 'online')}/>{member.activityPrivate ? 'Live activity hidden' : member.isStudying ? `Studying now${member.currentSubject ? ` · ${member.currentSubject}` : ''}` : 'Not currently studying'}</div></div>}
-      </div>)}</div> : <div className="community-loading"><Users size={19}/> No member profiles are available yet.</div>}
+      </div>)}</div> : <div className="community-loading"><Users size={19}/> {members.length ? 'No members match this filter.' : 'No member profiles are available yet.'}</div>}
     <p className="helper-note"><ShieldCheck size={14}/> Group members are listed even when they keep study totals private. Daily statistics and live study status are shown only when a member has enabled group sharing and friends visibility.</p>
   </Modal>;
 }

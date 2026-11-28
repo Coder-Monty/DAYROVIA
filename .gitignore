@@ -8,13 +8,3 @@ dist/
 .DS_Store
 firebase-debug.log
 ui-debug.log
-.gradle/
-build/
-app/build/
-local.properties
-
-*.jks
-*.keystore
-
-.env
-.env.*

@@ -14,3 +14,8 @@ npm run build
 ```
 
 Do not deploy until both the typecheck and production build succeed.
+
+
+## Additional v1.4.2 finish-handler fix
+
+`src/App.tsx` `StudyPage` now reads `saveNow` and `isRegistered` from `useAppStore()` and calls those context values directly. The finish handler no longer references an out-of-scope `store` variable. This fixes the `TS2552: Cannot find name 'store'` errors at the finish handler.

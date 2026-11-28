@@ -150,6 +150,7 @@ function loadLocal(key: string): AppData {
 interface StoreContextValue {
   data: AppData;
   update: (updater: (current: AppData) => AppData) => void;
+  saveNow: (snapshot: AppData) => Promise<void>;
   user: User | null;
   authReady: boolean;
   firebaseReady: boolean;
@@ -285,6 +286,57 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       };
     });
   }, [currentKey]);
+
+  // Timer Finish uses an immediate commit rather than waiting for the autosave debounce.
+  const saveNow = useCallback(async (snapshot: AppData) => {
+    const activeUser = currentUserRef.current;
+    if (activeUser && !activeUser.isAnonymous && isAccountDeletionPending(activeUser.uid)) {
+      throw new Error('Account deletion is pending. Cloud sync is paused.');
+    }
+    const previous = latestDataRef.current;
+    const changedActive = JSON.stringify(previous.activeSession) !== JSON.stringify(snapshot.activeSession);
+    const now = Date.now();
+    const prepared: AppData = {
+      ...snapshot,
+      updatedAt: now,
+      activeSessionUpdatedAt: changedActive ? now : Math.max(snapshot.activeSessionUpdatedAt || 0, previous.activeSessionUpdatedAt || 0),
+    };
+    latestDataRef.current = prepared;
+    pendingCloudRef.current = Boolean(activeUser && !activeUser.isAnonymous);
+    setData(prepared);
+    const localKey = activeUser && !activeUser.isAnonymous ? USER_KEY(activeUser.uid) : GUEST_KEY;
+    try { localStorage.setItem(localKey, JSON.stringify(prepared)); } catch { /* State remains available in memory. */ }
+
+    if (!activeUser || activeUser.isAnonymous || !db) {
+      setSyncState('local');
+      return;
+    }
+    if (!cloudReadyRef.current || !navigator.onLine) {
+      try { localStorage.setItem(`${localKey}:pending`, '1'); } catch { /* Pending flag remains in memory. */ }
+      setSyncState('error');
+      throw new Error(!navigator.onLine ? 'You are offline. The session is saved on this device and will sync when you reconnect.' : 'Cloud sync is still starting. The session is saved locally; use Retry cloud sync if it does not appear on your other devices.');
+    }
+
+    try {
+      setSyncState('syncing');
+      await enqueueCloudWrite(activeUser.uid, prepared);
+      if (currentUserRef.current?.uid !== activeUser.uid) return;
+      const serialized = JSON.stringify(prepared);
+      lastCloudSavedRef.current = serialized;
+      if (JSON.stringify(latestDataRef.current) === serialized) {
+        pendingCloudRef.current = false;
+        try { localStorage.removeItem(`${localKey}:pending`); } catch { /* Cloud save already succeeded. */ }
+        setSyncState('synced');
+      } else {
+        setSyncState('syncing');
+      }
+    } catch (error) {
+      pendingCloudRef.current = true;
+      try { localStorage.setItem(`${localKey}:pending`, '1'); } catch { /* Pending state remains in memory. */ }
+      setSyncState('error');
+      throw error;
+    }
+  }, [enqueueCloudWrite]);
 
   useEffect(() => {
     if (!firebaseEnabled) return;
@@ -628,10 +680,13 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       const todayMinutes = data.sessions.filter((session) => todayKey(new Date(session.startedAt)) === today && session.phase === 'focus' && session.status === 'completed').reduce((total, session) => total + session.durationMs, 0) / 60000
         + (data.activeSession?.phase === 'focus' && todayKey(new Date(data.activeSession.startedAt)) === today ? activeDuration(data.activeSession) / 60000 : 0);
       const dailyMinutes: Record<string, number> = {};
-      for (let offset = 6; offset >= 0; offset -= 1) {
+      // Keep each local calendar day independent; these are bounded buckets, not cumulative totals.
+      for (let offset = 29; offset >= 0; offset -= 1) {
         const date = addDays(today, -offset);
-        const completed = data.sessions.filter((session) => todayKey(new Date(session.startedAt)) === date && session.phase === 'focus' && session.status === 'completed').reduce((total, session) => total + session.durationMs, 0);
-        const activeForDay = data.activeSession?.phase === 'focus' && todayKey(new Date(data.activeSession.startedAt)) === date ? activeDuration(data.activeSession) : 0;
+        const dayStart = dateFromKey(date).getTime();
+        const nextDayStart = dateFromKey(addDays(date, 1)).getTime();
+        const completed = data.sessions.filter((session) => session.startedAt >= dayStart && session.startedAt < nextDayStart && session.phase === 'focus' && session.status === 'completed').reduce((total, session) => total + session.durationMs, 0);
+        const activeForDay = data.activeSession?.phase === 'focus' && data.activeSession.startedAt >= dayStart && data.activeSession.startedAt < nextDayStart ? activeDuration(data.activeSession) : 0;
         dailyMinutes[date] = Math.round((completed + activeForDay) / 60000);
       }
       publishStudyStatus(user.uid, Math.round(todayMinutes), subject, Boolean(data.activeSession?.phase === 'focus' && data.activeSession?.resumedAt), data.visibility, dailyMinutes).catch(() => undefined);
@@ -805,19 +860,23 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       const completed = data.sessions.filter((session) => session.status === 'completed' && session.phase === 'focus');
       const active = data.activeSession?.phase === 'focus' ? data.activeSession : null;
       const activeMs = active ? elapsedMs(active) : 0;
+      const todayEnd = dateFromKey(addDays(today, 1)).getTime();
+      const weekEnd = dateFromKey(addDays(today, 7 - weekOffset)).getTime();
+      const nextMonthStart = new Date(dateFromKey(today).getFullYear(), dateFromKey(today).getMonth() + 1, 1, 0, 0, 0, 0).getTime();
+      const minutesInRange = (start: number, end: number) => {
+        const done = completed.filter((session) => session.startedAt >= start && session.startedAt < end).reduce((sum, session) => sum + session.durationMs, 0);
+        const running = active && active.startedAt >= start && active.startedAt < end ? activeMs : 0;
+        return Math.round((done + running) / 60_000);
+      };
       const dailyMinutes: Record<string, number> = {};
-      for (let offset = 6; offset >= 0; offset -= 1) {
+      for (let offset = 29; offset >= 0; offset -= 1) {
         const dateKey = addDays(today, -offset);
-        const dayStart = dateFromKey(dateKey).getTime();
-        const nextDayStart = dateFromKey(addDays(dateKey, 1)).getTime();
-        const completedForDay = completed.filter((session) => session.startedAt >= dayStart && session.startedAt < nextDayStart).reduce((sum, session) => sum + session.durationMs, 0);
-        const activeForDay = active && active.startedAt >= dayStart && active.startedAt < nextDayStart ? activeMs : 0;
-        dailyMinutes[dateKey] = Math.round((completedForDay + activeForDay) / 60_000);
+        dailyMinutes[dateKey] = minutesInRange(dateFromKey(dateKey).getTime(), dateFromKey(addDays(dateKey, 1)).getTime());
       }
       const stats = {
-        todayMinutes: Math.round((completed.filter((session) => session.startedAt >= todayStart).reduce((sum, session) => sum + session.durationMs, 0) + (active && active.startedAt >= todayStart ? activeMs : 0)) / 60_000),
-        weekMinutes: Math.round((completed.filter((session) => session.startedAt >= weekStart).reduce((sum, session) => sum + session.durationMs, 0) + (active && active.startedAt >= weekStart ? activeMs : 0)) / 60_000),
-        monthMinutes: Math.round((completed.filter((session) => session.startedAt >= monthStart).reduce((sum, session) => sum + session.durationMs, 0) + (active && active.startedAt >= monthStart ? activeMs : 0)) / 60_000),
+        todayMinutes: minutesInRange(todayStart, todayEnd),
+        weekMinutes: minutesInRange(weekStart, weekEnd),
+        monthMinutes: minutesInRange(monthStart, nextMonthStart),
         dailyMinutes,
       };
       const groupIds = groups.map((group) => group.id);
@@ -902,11 +961,11 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
   const themeResolved = data.theme === 'system' ? (systemDark ? 'dark' : 'light') : data.theme;
   const value = useMemo<StoreContextValue>(() => ({
-    data, update, user, authReady, firebaseReady: firebaseEnabled, isRegistered, syncState,
+    data, update, saveNow, user, authReady, firebaseReady: firebaseEnabled, isRegistered, syncState,
     themeResolved, selectedDate, setSelectedDate, toast, toastMessage, authError,
     clearAuthError: () => setAuthError(''), signInEmail, signUpEmail, signInGoogle, sendReset, signOutUser, resetWorkspace, deleteAccount, retrySync,
     groups, publicGroups, friends, incomingRequests, outgoingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, removeFriend, loadGroupBoard, pendingGoogleName, completeGoogleNameChoice,
-  }), [data, update, user, authReady, isRegistered, syncState, themeResolved, selectedDate, toast, toastMessage, authError, signInEmail, signUpEmail, signInGoogle, sendReset, signOutUser, resetWorkspace, deleteAccount, retrySync, groups, publicGroups, friends, incomingRequests, outgoingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, removeFriend, loadGroupBoard, pendingGoogleName, completeGoogleNameChoice]);
+  }), [data, update, saveNow, user, authReady, isRegistered, syncState, themeResolved, selectedDate, toast, toastMessage, authError, signInEmail, signUpEmail, signInGoogle, sendReset, signOutUser, resetWorkspace, deleteAccount, retrySync, groups, publicGroups, friends, incomingRequests, outgoingRequests, refreshCommunity, createGroup, joinGroup, findFriend, requestFriend, acceptRequest, removeFriend, loadGroupBoard, pendingGoogleName, completeGoogleNameChoice]);
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }
 
